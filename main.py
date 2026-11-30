@@ -2,80 +2,43 @@
 import asyncio
 import os
 import sqlite3
-from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
+    Message, CallbackQuery,
+    InlineKeyboardMarkup, InlineKeyboardButton
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = (
     os.getenv("BOT_TOKEN")
     or os.getenv("TELEGRAM_BOT_TOKEN")
     or ""
 )
+
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7021717575"))
-DB_PATH = os.getenv("DB_PATH", "shop.db")
 
-PRODUCTS = {
-    "canada": {
-        "country": "🇨🇦 Канада",
-        "name": "SIM/eSIM-план Канада",
-        "price": 50,
-        "stock": 0,
-    },
-    "usa": {
-        "country": "🇺🇸 США",
-        "name": "SIM/eSIM-план США",
-        "price": 50,
-        "stock": 0,
-    },
-    "brazil": {
-        "country": "🇧🇷 Бразилия",
-        "name": "SIM/eSIM-план Бразилия",
-        "price": 50,
-        "stock": 0,
-    },
-    "india": {
-        "country": "🇮🇳 Индия",
-        "name": "SIM/eSIM-план Индия",
-        "price": 40,
-        "stock": 0,
-    },
-}
-
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
+db = sqlite3.connect("shop.db")
+db.execute("""
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    username TEXT,
+    product TEXT,
+    status TEXT
+)
+""")
+db.commit()
 
-def db():
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def init_db():
-    with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS orders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                product_key TEXT NOT NULL,
-                product_name TEXT NOT NULL,
-                price INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        """)
-
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID
+PRODUCTS = {
+    "canada": "🇨🇦 Канада",
+    "usa": "🇺🇸 США",
+    "brazil": "🇧🇷 Бразилия",
+    "india": "🇮🇳 Индия"
+}
 
 
 def main_keyboard():
@@ -85,87 +48,74 @@ def main_keyboard():
             callback_data="catalog"
         )],
         [InlineKeyboardButton(
-            text="📦 Мои заявки",
-            callback_data="orders"
+            text="📦 Мои заказы",
+            callback_data="my_orders"
         )],
         [InlineKeyboardButton(
-            text="👨‍💻 Поддержка",
+            text="🆘 Поддержка",
             url="https://t.me/gempip"
-        )],
-    ])
-
-
-def back_keyboard(destination="home"):
-    callback = "home" if destination == "home" else "catalog"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="⬅️ Назад",
-            callback_data=callback
         )]
     ])
 
 
 def catalog_keyboard():
-    kb = InlineKeyboardBuilder()
+    buttons = []
+    for key, name in PRODUCTS.items():
+        buttons.append([
+            InlineKeyboardButton(
+                text=name,
+                callback_data=f"product:{key}"
+            )
+        ])
 
-    for key, item in PRODUCTS.items():
-        kb.button(
-            text=f"{item['country']} — {item['price']} ⭐",
-            callback_data=f"product:{key}"
+    buttons.append([
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data="home"
         )
-
-    kb.button(
-        text="⬅️ Назад",
-        callback_data="home"
-    )
-    kb.adjust(1)
-    return kb.as_markup()
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "🟣 <b>NUMBER SHOP</b>\n\n"
-        "Каталог обычных SIM/eSIM-планов.\n"
-        "Выбери нужный раздел:",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
+        "🛍 Добро пожаловать в NUMBER SHOP!\n\n"
+        "Выберите нужный раздел:",
+        reply_markup=main_keyboard()
     )
 
 
 @dp.callback_query(F.data == "home")
-async def home(call: CallbackQuery):
-    await call.message.edit_text(
-        "🟣 <b>NUMBER SHOP</b>\n\nВыбери раздел:",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
+async def home(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "🏠 Главное меню",
+        reply_markup=main_keyboard()
     )
-    await call.answer()
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "catalog")
-async def catalog(call: CallbackQuery):
-    await call.message.edit_text(
-        "🌍 <b>Каталог</b>\n\nВыбери страну:",
-        reply_markup=catalog_keyboard(),
-        parse_mode="HTML"
+async def catalog(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "🌍 Выберите страну:",
+        reply_markup=catalog_keyboard()
     )
-    await call.answer()
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("product:"))
-async def product(call: CallbackQuery):
-    key = call.data.split(":", 1)[1]
-    item = PRODUCTS.get(key)
+async def product(callback: CallbackQuery):
+    key = callback.data.split(":")[1]
 
-    if not item:
-        await call.answer("Товар не найден", show_alert=True)
+    if key not in PRODUCTS:
+        await callback.answer("Товар не найден", show_alert=True)
         return
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text="🛒 Оставить заявку",
-            callback_data=f"buy:{key}"
+            callback_data=f"order:{key}"
         )],
         [InlineKeyboardButton(
             text="⬅️ Назад",
@@ -173,200 +123,191 @@ async def product(call: CallbackQuery):
         )]
     ])
 
-    await call.message.edit_text(
-        f"{item['country']}\n\n"
-        f"<b>{item['name']}</b>\n"
-        f"Цена: {item['price']} ⭐\n\n"
-        "Наличие и возможность покупки уточняются. "
-        "Заявка не является оплатой или подтверждением заказа.",
-        reply_markup=kb,
-        parse_mode="HTML"
+    await callback.message.edit_text(
+        f"📦 Товар: {PRODUCTS[key]}\n\n"
+        "Нажмите кнопку ниже, чтобы проверить наличие.",
+        reply_markup=keyboard
     )
-    await call.answer()
+    await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("buy:"))
-async def buy(call: CallbackQuery):
-    key = call.data.split(":", 1)[1]
-    item = PRODUCTS.get(key)
+@dp.callback_query(F.data.startswith("order:"))
+async def order(callback: CallbackQuery):
+    key = callback.data.split(":")[1]
 
-    if not item:
-        await call.answer("Товар не найден", show_alert=True)
+    if key not in PRODUCTS:
+        await callback.answer("Товар не найден", show_alert=True)
         return
 
-    with db() as con:
-        cur = con.execute(
-            """
-            INSERT INTO orders
-            (user_id, username, product_key, product_name,
-             price, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                call.from_user.id,
-                call.from_user.username or "",
-                key,
-                item["name"],
-                item["price"],
-                "ожидает проверки",
-                datetime.now(timezone.utc).isoformat()
-            )
+    cursor = db.execute(
+        "INSERT INTO orders (user_id, username, product, status) "
+        "VALUES (?, ?, ?, ?)",
+        (
+            callback.from_user.id,
+            callback.from_user.username or "",
+            PRODUCTS[key],
+            "pending"
         )
-        order_id = cur.lastrowid
-
-    if ADMIN_ID:
-        await call.bot.send_message(
-            ADMIN_ID,
-            f"📥 Новая заявка #{order_id}\n"
-            f"Товар: {item['name']}\n"
-            f"Пользователь: {call.from_user.id}\n"
-            f"Цена в каталоге: {item['price']} ⭐"
-        )
-
-    await call.message.edit_text(
-        f"✅ <b>Заявка создана!</b>\n\n"
-        f"Номер заявки: #{order_id}\n"
-        f"Товар: {item['name']}\n\n"
-        "Это не оплата и не подтверждённая покупка. "
-        "Администратор должен проверить наличие.",
-        reply_markup=back_keyboard("home"),
-        parse_mode="HTML"
     )
-    await call.answer()
+    db.commit()
+
+    order_id = cursor.lastrowid
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Есть",
+                callback_data=f"approve:{order_id}"
+            ),
+            InlineKeyboardButton(
+                text="❌ Нет",
+                callback_data=f"reject:{order_id}"
+            )
+        ]
+    ])
+
+    await bot.send_message(
+        ADMIN_ID,
+        f"🔔 Новая заявка №{order_id}\n\n"
+        f"Товар: {PRODUCTS[key]}\n"
+        f"Покупатель: @{callback.from_user.username or 'без username'}\n"
+        f"ID: {callback.from_user.id}\n\n"
+        "Есть товар в наличии?",
+        reply_markup=keyboard
+    )
+
+    await callback.message.edit_text(
+        "✅ Заявка отправлена!\n\n"
+        "Проверяем наличие товара. "
+        "Мы сообщим вам результат."
+    )
+    await callback.answer("Заявка создана!")
 
 
-@dp.callback_query(F.data == "orders")
-async def orders(call: CallbackQuery):
-    with db() as con:
-        rows = con.execute(
-            """
-            SELECT id, product_name, price, status
-            FROM orders
-            WHERE user_id=?
-            ORDER BY id DESC
-            LIMIT 10
-            """,
-            (call.from_user.id,)
-        ).fetchall()
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    order_id = int(callback.data.split(":")[1])
+
+    row = db.execute(
+        "SELECT user_id, product, status FROM orders WHERE id=?",
+        (order_id,)
+    ).fetchone()
+
+    if not row or row[2] != "pending":
+        await callback.answer("Заявка уже обработана")
+        return
+
+    user_id, product_name, status = row
+
+    db.execute(
+        "UPDATE orders SET status='approved' WHERE id=?",
+        (order_id,)
+    )
+    db.commit()
+
+    await bot.send_message(
+        user_id,
+        f"✅ Товар есть в наличии!\n\n"
+        f"Ваш заказ №{order_id}: {product_name}\n\n"
+        "Свяжитесь с поддержкой для дальнейшего оформления."
+    )
+
+    await callback.message.edit_text(
+        f"✅ Заказ №{order_id}\n"
+        f"Товар: {product_name}\n"
+        "Статус: есть в наличии."
+    )
+    await callback.answer("Подтверждено")
+
+
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    order_id = int(callback.data.split(":")[1])
+
+    row = db.execute(
+        "SELECT user_id, product, status FROM orders WHERE id=?",
+        (order_id,)
+    ).fetchone()
+
+    if not row or row[2] != "pending":
+        await callback.answer("Заявка уже обработана")
+        return
+
+    user_id, product_name, status = row
+
+    db.execute(
+        "UPDATE orders SET status='rejected' WHERE id=?",
+        (order_id,)
+    )
+    db.commit()
+
+    await bot.send_message(
+        user_id,
+        f"❌ К сожалению, товара нет в наличии:\n"
+        f"{product_name}\n\n"
+        "Попробуйте позже."
+    )
+
+    await callback.message.edit_text(
+        f"❌ Заказ №{order_id}\n"
+        f"Товар: {product_name}\n"
+        "Статус: нет в наличии."
+    )
+    await callback.answer("Отклонено")
+
+
+@dp.callback_query(F.data == "my_orders")
+async def my_orders(callback: CallbackQuery):
+    rows = db.execute(
+        "SELECT id, product, status FROM orders "
+        "WHERE user_id=? ORDER BY id DESC LIMIT 10",
+        (callback.from_user.id,)
+    ).fetchall()
 
     if not rows:
-        result = "У тебя пока нет заявок."
+        text = "📦 У вас пока нет заказов."
     else:
-        result = "📦 <b>Твои заявки</b>\n\n"
-
-        for row in rows:
-            result += (
-                f"#{row['id']} — {row['product_name']}\n"
-                f"{row['price']} ⭐ · {row['status']}\n\n"
+        text = "📦 Ваши заказы:\n\n"
+        for order_id, product_name, status in rows:
+            text += (
+                f"№{order_id} — {product_name}\n"
+                f"Статус: {status}\n\n"
             )
 
-    await call.message.edit_text(
-        result,
-        reply_markup=back_keyboard("home"),
-        parse_mode="HTML"
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="home"
+            )]
+        ])
     )
-    await call.answer()
+    await callback.answer()
 
 
 @dp.message(Command("admin"))
-async def admin_help(message: Message):
-    if not is_admin(message.from_user.id):
+async def admin(message: Message):
+    if message.from_user.id != ADMIN_ID:
         return
+
+    count = db.execute(
+        "SELECT COUNT(*) FROM orders"
+    ).fetchone()[0]
 
     await message.answer(
-        "🔐 <b>Админ-панель</b>\n\n"
-        "/stock canada 5 — изменить остаток\n"
-        "/price canada 50 — изменить цену\n"
-        "/orders — все последние заявки\n"
-        "/home — главное меню",
-        reply_markup=back_keyboard("home"),
-        parse_mode="HTML"
-    )
-
-
-@dp.message(Command("stock"))
-async def set_stock(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    args = (message.text or "").split()
-
-    if (
-        len(args) != 3
-        or args[1] not in PRODUCTS
-        or not args[2].isdigit()
-    ):
-        await message.answer("Формат: /stock canada 5")
-        return
-
-    PRODUCTS[args[1]]["stock"] = int(args[2])
-    await message.answer(
-        f"Остаток {args[1]}: {args[2]}"
-    )
-
-
-@dp.message(Command("price"))
-async def set_price(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    args = (message.text or "").split()
-
-    if (
-        len(args) != 3
-        or args[1] not in PRODUCTS
-        or not args[2].isdigit()
-        or int(args[2]) < 1
-    ):
-        await message.answer("Формат: /price canada 50")
-        return
-
-    PRODUCTS[args[1]]["price"] = int(args[2])
-    await message.answer(
-        f"Цена {args[1]}: {args[2]} ⭐"
-    )
-
-
-@dp.message(Command("orders"))
-async def admin_orders(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    with db() as con:
-        rows = con.execute(
-            """
-            SELECT id, user_id, product_name, price, status
-            FROM orders
-            ORDER BY id DESC
-            LIMIT 20
-            """
-        ).fetchall()
-
-    if not rows:
-        await message.answer("Заявок пока нет.")
-        return
-
-    result = "📋 <b>Последние заявки</b>\n\n"
-
-    for row in rows:
-        result += (
-            f"#{row['id']} | user {row['user_id']} | "
-            f"{row['product_name']} | {row['price']} ⭐ | "
-            f"{row['status']}\n"
-        )
-
-    await message.answer(
-        result,
-        parse_mode="HTML"
-    )
-
-
-@dp.message(Command("home"))
-async def home_command(message: Message):
-    await message.answer(
-        "🟣 <b>NUMBER SHOP</b>\n\nВыбери раздел:",
-        reply_markup=main_keyboard(),
-        parse_mode="HTML"
+        f"⚙️ Админ-панель\n\n"
+        f"Всего заявок: {count}\n"
+        f"Ожидают проверки: "
+        f"{db.execute('SELECT COUNT(*) FROM orders WHERE status=?', ('pending',)).fetchone()[0]}"
     )
 
 
@@ -374,13 +315,7 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN")
 
-    init_db()
-    bot = Bot(token=BOT_TOKEN)
-
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
