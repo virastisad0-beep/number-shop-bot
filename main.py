@@ -13,9 +13,6 @@ from aiogram.types import (
     InlineKeyboardButton,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from dotenv import load_dotenv
-
-load_dotenv()
 
 BOT_TOKEN = (
     os.getenv("BOT_TOKEN")
@@ -72,14 +69,13 @@ def init_db():
                 product_name TEXT NOT NULL,
                 price INTEGER NOT NULL,
                 status TEXT NOT NULL,
-                telegram_charge_id TEXT,
                 created_at TEXT NOT NULL
             )
         """)
 
 
 def is_admin(user_id):
-    return ADMIN_ID != 0 and user_id == ADMIN_ID
+    return user_id == ADMIN_ID
 
 
 def main_keyboard():
@@ -89,7 +85,7 @@ def main_keyboard():
             callback_data="catalog"
         )],
         [InlineKeyboardButton(
-            text="📦 Мои заказы",
+            text="📦 Мои заявки",
             callback_data="orders"
         )],
         [InlineKeyboardButton(
@@ -99,15 +95,29 @@ def main_keyboard():
     ])
 
 
+def back_keyboard(destination="home"):
+    callback = "home" if destination == "home" else "catalog"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data=callback
+        )]
+    ])
+
+
 def catalog_keyboard():
     kb = InlineKeyboardBuilder()
 
     for key, item in PRODUCTS.items():
         kb.button(
             text=f"{item['country']} — {item['price']} ⭐",
-            callback_data=f"product:{key}",
+            callback_data=f"product:{key}"
         )
 
+    kb.button(
+        text="⬅️ Назад",
+        callback_data="home"
+    )
     kb.adjust(1)
     return kb.as_markup()
 
@@ -116,21 +126,29 @@ def catalog_keyboard():
 async def start(message: Message):
     await message.answer(
         "🟣 <b>NUMBER SHOP</b>\n\n"
-        "Каталог легальных SIM/eSIM-планов "
-        "для обычной мобильной связи.\n\n"
-        "Выбери раздел:",
+        "Каталог обычных SIM/eSIM-планов.\n"
+        "Выбери нужный раздел:",
         reply_markup=main_keyboard(),
-        parse_mode="HTML",
+        parse_mode="HTML"
     )
+
+
+@dp.callback_query(F.data == "home")
+async def home(call: CallbackQuery):
+    await call.message.edit_text(
+        "🟣 <b>NUMBER SHOP</b>\n\nВыбери раздел:",
+        reply_markup=main_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
 
 
 @dp.callback_query(F.data == "catalog")
 async def catalog(call: CallbackQuery):
     await call.message.edit_text(
-        "🌍 <b>Каталог SIM/eSIM-планов</b>\n\n"
-        "Это демонстрационные товары.",
+        "🌍 <b>Каталог</b>\n\nВыбери страну:",
         reply_markup=catalog_keyboard(),
-        parse_mode="HTML",
+        parse_mode="HTML"
     )
     await call.answer()
 
@@ -144,22 +162,77 @@ async def product(call: CallbackQuery):
         await call.answer("Товар не найден", show_alert=True)
         return
 
-    if item["stock"] <= 0:
-        await call.answer("Пока нет в наличии", show_alert=True)
-        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🛒 Оставить заявку",
+            callback_data=f"buy:{key}"
+        )],
+        [InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data="catalog"
+        )]
+    ])
 
-    await call.answer(
-        "Демонстрационный режим: покупки отключены.",
-        show_alert=True,
+    await call.message.edit_text(
+        f"{item['country']}\n\n"
+        f"<b>{item['name']}</b>\n"
+        f"Цена: {item['price']} ⭐\n\n"
+        "Наличие и возможность покупки уточняются. "
+        "Заявка не является оплатой или подтверждением заказа.",
+        reply_markup=kb,
+        parse_mode="HTML"
     )
+    await call.answer()
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy(call: CallbackQuery):
-    await call.answer(
-        "Реальные покупки пока отключены.",
-        show_alert=True,
+    key = call.data.split(":", 1)[1]
+    item = PRODUCTS.get(key)
+
+    if not item:
+        await call.answer("Товар не найден", show_alert=True)
+        return
+
+    with db() as con:
+        cur = con.execute(
+            """
+            INSERT INTO orders
+            (user_id, username, product_key, product_name,
+             price, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                call.from_user.id,
+                call.from_user.username or "",
+                key,
+                item["name"],
+                item["price"],
+                "ожидает проверки",
+                datetime.now(timezone.utc).isoformat()
+            )
+        )
+        order_id = cur.lastrowid
+
+    if ADMIN_ID:
+        await call.bot.send_message(
+            ADMIN_ID,
+            f"📥 Новая заявка #{order_id}\n"
+            f"Товар: {item['name']}\n"
+            f"Пользователь: {call.from_user.id}\n"
+            f"Цена в каталоге: {item['price']} ⭐"
+        )
+
+    await call.message.edit_text(
+        f"✅ <b>Заявка создана!</b>\n\n"
+        f"Номер заявки: #{order_id}\n"
+        f"Товар: {item['name']}\n\n"
+        "Это не оплата и не подтверждённая покупка. "
+        "Администратор должен проверить наличие.",
+        reply_markup=back_keyboard("home"),
+        parse_mode="HTML"
     )
+    await call.answer()
 
 
 @dp.callback_query(F.data == "orders")
@@ -173,13 +246,13 @@ async def orders(call: CallbackQuery):
             ORDER BY id DESC
             LIMIT 10
             """,
-            (call.from_user.id,),
+            (call.from_user.id,)
         ).fetchall()
 
     if not rows:
-        result = "У тебя пока нет заказов."
+        result = "У тебя пока нет заявок."
     else:
-        result = "📦 <b>Твои заказы</b>\n\n"
+        result = "📦 <b>Твои заявки</b>\n\n"
 
         for row in rows:
             result += (
@@ -189,8 +262,8 @@ async def orders(call: CallbackQuery):
 
     await call.message.edit_text(
         result,
-        reply_markup=main_keyboard(),
-        parse_mode="HTML",
+        reply_markup=back_keyboard("home"),
+        parse_mode="HTML"
     )
     await call.answer()
 
@@ -201,11 +274,13 @@ async def admin_help(message: Message):
         return
 
     await message.answer(
-        "🔐 <b>Панель администратора</b>\n\n"
+        "🔐 <b>Админ-панель</b>\n\n"
         "/stock canada 5 — изменить остаток\n"
         "/price canada 50 — изменить цену\n"
-        "/orders — посмотреть заказы",
-        parse_mode="HTML",
+        "/orders — все последние заявки\n"
+        "/home — главное меню",
+        reply_markup=back_keyboard("home"),
+        parse_mode="HTML"
     )
 
 
@@ -225,7 +300,9 @@ async def set_stock(message: Message):
         return
 
     PRODUCTS[args[1]]["stock"] = int(args[2])
-    await message.answer(f"Остаток {args[1]}: {args[2]}")
+    await message.answer(
+        f"Остаток {args[1]}: {args[2]}"
+    )
 
 
 @dp.message(Command("price"))
@@ -245,7 +322,9 @@ async def set_price(message: Message):
         return
 
     PRODUCTS[args[1]]["price"] = int(args[2])
-    await message.answer(f"Цена {args[1]}: {args[2]} ⭐")
+    await message.answer(
+        f"Цена {args[1]}: {args[2]} ⭐"
+    )
 
 
 @dp.message(Command("orders"))
@@ -264,10 +343,10 @@ async def admin_orders(message: Message):
         ).fetchall()
 
     if not rows:
-        await message.answer("Заказов пока нет.")
+        await message.answer("Заявок пока нет.")
         return
 
-    result = "📋 <b>Последние заказы</b>\n\n"
+    result = "📋 <b>Последние заявки</b>\n\n"
 
     for row in rows:
         result += (
@@ -276,14 +355,24 @@ async def admin_orders(message: Message):
             f"{row['status']}\n"
         )
 
-    await message.answer(result, parse_mode="HTML")
+    await message.answer(
+        result,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(Command("home"))
+async def home_command(message: Message):
+    await message.answer(
+        "🟣 <b>NUMBER SHOP</b>\n\nВыбери раздел:",
+        reply_markup=main_keyboard(),
+        parse_mode="HTML"
+    )
 
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "Не задан BOT_TOKEN или TELEGRAM_BOT_TOKEN"
-        )
+        raise RuntimeError("Не задан BOT_TOKEN")
 
     init_db()
     bot = Bot(token=BOT_TOKEN)
