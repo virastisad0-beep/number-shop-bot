@@ -38,7 +38,7 @@ RESERVE_MINUTES = 10     # через сколько минут снимаем �
 if not TOKEN:
     raise RuntimeError("Укажи BOT_TOKEN в переменных хостинга")
 if not API_ID or not API_HASH:
-    raise RuntimeError("Укажи API_ID и API_HASH (my.telegram.org) в переменных хостинга")
+    raise RuntimeError("Укажи 30348473 и 1d45de93c6e7450fed19dfb7f98fdcce (my.telegram.org) в переменных хостинга")
 
 logging.basicConfig(level=logging.INFO)
 
