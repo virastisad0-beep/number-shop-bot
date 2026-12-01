@@ -26,8 +26,8 @@ except ImportError:
 
 # ---------- НАСТРОЙКИ (переменные окружения на хостинге или .env) ----------
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-API_ID = int(os.getenv("API_ID", "0"))          # с my.telegram.org
-API_HASH = os.getenv("API_HASH", "")            # с my.telegram.org
+API_ID = int(os.getenv("30348473", "0"))          # с my.telegram.org
+API_HASH = os.getenv("1d45de93c6e7450fed19dfb7f98fdcce", "")            # с my.telegram.org
 ADMINS = {int(x) for x in (os.getenv("ADMINS") or os.getenv("ADMIN_ID") or "7021717575").split(",") if x.strip()}
 SUPPORT = os.getenv("SUPPORT", "gempip")
 
