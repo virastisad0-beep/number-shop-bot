@@ -26,8 +26,8 @@ except ImportError:
 
 # ---------- НАСТРОЙКИ (переменные окружения на хостинге или .env) ----------
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-API_ID = int(os.getenv("30348473", "0"))          # с my.telegram.org
-API_HASH = os.getenv("1d45de93c6e7450fed19dfb7f98fdcce", "")            # с my.telegram.org
+API_ID = int(os.getenv("API_ID", "30348473"))          # с my.telegram.org
+API_HASH = os.getenv("API_HASH", "1d45de93c6e7450fed19dfb7f98fdcce")            # с my.telegram.org
 ADMINS = {int(x) for x in (os.getenv("ADMINS") or os.getenv("ADMIN_ID") or "7021717575").split(",") if x.strip()}
 SUPPORT = os.getenv("SUPPORT", "gempip")
 
@@ -38,7 +38,7 @@ RESERVE_MINUTES = 10     # через сколько минут снимаем �
 if not TOKEN:
     raise RuntimeError("Укажи BOT_TOKEN в переменных хостинга")
 if not API_ID or not API_HASH:
-    raise RuntimeError("Укажи 30348473 и 1d45de93c6e7450fed19dfb7f98fdcce (my.telegram.org) в переменных хостинга")
+    raise RuntimeError("Укажи API_ID и API_HASH (my.telegram.org) в переменных хостинга")
 
 logging.basicConfig(level=logging.INFO)
 
