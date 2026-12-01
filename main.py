@@ -1,32 +1,36 @@
 import asyncio
 import os
 import sqlite3
-import logging
+from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery,
-    InlineKeyboardMarkup, InlineKeyboardButton
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    LabeledPrice, PreCheckoutQuery
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "7021717575"))
+TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = 7021717575
+SUPPORT = "https://t.me/gempip"
 
-logging.basicConfig(level=logging.INFO)
+if not TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN")
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(TOKEN)
 dp = Dispatcher()
 
 db = sqlite3.connect("shop.db")
 db.row_factory = sqlite3.Row
 
-# Создание и обновление базы
 db.execute("""
 CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    price INTEGER NOT NULL DEFAULT 0,
+    description TEXT DEFAULT '',
+    price INTEGER NOT NULL,
+    stock INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1
 )
 """)
@@ -35,446 +39,445 @@ db.execute("""
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
-    product_id INTEGER,
-    product_name TEXT,
-    status TEXT NOT NULL DEFAULT 'pending'
+    product_id INTEGER NOT NULL,
+    product_name TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
 )
 """)
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-)
-""")
-
-columns = [
-    row["name"] for row in
-    db.execute("PRAGMA table_info(orders)").fetchall()
-]
-
-if "product_id" not in columns:
-    db.execute("ALTER TABLE orders ADD COLUMN product_id INTEGER")
-
-if "product_name" not in columns:
-    db.execute("ALTER TABLE orders ADD COLUMN product_name TEXT")
-
-if "status" not in columns:
-    db.execute("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'pending'")
-
-db.execute(
-    "INSERT OR IGNORE INTO settings VALUES ('sales_open', '1')"
-)
-
-if db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
-    db.executemany(
-        "INSERT INTO products (name, price) VALUES (?, ?)",
-        [
-            ("SIM/eSIM Канада", 500),
-            ("SIM/eSIM США", 500),
-            ("SIM/eSIM Бразилия", 450),
-            ("SIM/eSIM Индия", 400)
-        ]
-    )
 
 db.commit()
 
 
-def sales_open():
-    row = db.execute(
-        "SELECT value FROM settings WHERE key='sales_open'"
-    ).fetchone()
-    return row["value"] == "1"
+def seed():
+    count = db.execute(
+        "SELECT COUNT(*) FROM products"
+    ).fetchone()[0]
+
+    if count == 0:
+        db.executemany(
+            """
+            INSERT INTO products
+            (name, description, price, stock)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                ("Чехол для телефона", "Защитный чехол", 50, 10),
+                ("Брелок", "Аксессуар", 30, 15),
+                ("Набор наклеек", "Декоративный набор", 20, 25),
+            ]
+        )
+        db.commit()
 
 
-def main_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog")],
-        [InlineKeyboardButton(text="📦 Мои заказы", callback_data="orders")],
-        [InlineKeyboardButton(text="🆘 Поддержка", url="https://t.me/gempip")]
+seed()
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def main_keyboard():
+    return keyboard([
+        [InlineKeyboardButton(
+            text="🛍 Каталог",
+            callback_data="catalog"
+        )],
+        [InlineKeyboardButton(
+            text="👤 Мой профиль",
+            callback_data="profile"
+        )],
+        [InlineKeyboardButton(
+            text="💬 Поддержка",
+            url=SUPPORT
+        )]
     ])
 
 
-def admin_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить товар", callback_data="add")],
-        [InlineKeyboardButton(text="💰 Изменить цену", callback_data="prices")],
-        [InlineKeyboardButton(text="🗑 Удалить товар", callback_data="delete")],
-        [InlineKeyboardButton(text="📦 Заказы", callback_data="allorders")],
-        [InlineKeyboardButton(text="🔒 / 🔓 Продажи", callback_data="toggle")],
-        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")]
+def back_button():
+    return keyboard([
+        [InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data="catalog"
+        )]
     ])
-
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID
 
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "🛍 NUMBER SHOP\n\nДобро пожаловать!",
-        reply_markup=main_menu()
-    )
-
-
-@dp.message(Command("admin"))
-async def admin(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-
-    await message.answer(
-        "⚙️ АДМИН-ПАНЕЛЬ",
-        reply_markup=admin_menu()
-    )
-
-
-@dp.callback_query(F.data == "home")
-async def home(c: CallbackQuery):
-    await c.answer()
-    await c.message.edit_text(
-        "🛍 NUMBER SHOP",
-        reply_markup=main_menu()
+        "✨ NUMBER SHOP\n\n"
+        "Добро пожаловать в магазин!\n"
+        "Выбирай нужный раздел ниже.",
+        reply_markup=main_keyboard()
     )
 
 
 @dp.callback_query(F.data == "catalog")
-async def catalog(c: CallbackQuery):
-    await c.answer()
+async def catalog(call: CallbackQuery):
+    products = db.execute("""
+        SELECT * FROM products
+        WHERE active = 1
+        ORDER BY id DESC
+    """).fetchall()
 
-    if not sales_open():
-        await c.message.edit_text("🔒 Продажи временно закрыты.")
-        return
+    rows = []
 
-    products = db.execute(
-        "SELECT * FROM products WHERE active=1 ORDER BY id"
-    ).fetchall()
-
-    buttons = []
     for p in products:
-        buttons.append([
+        rows.append([
             InlineKeyboardButton(
-                text=f"{p['name']} — {p['price']} грн",
-                callback_data=f"item:{p['id']}"
+                text=f"📦 {p['name']} · ⭐ {p['price']}",
+                callback_data=f"product:{p['id']}"
             )
         ])
 
-    buttons.append([
-        InlineKeyboardButton(text="⬅️ Назад", callback_data="home")
+    rows.append([
+        InlineKeyboardButton(
+            text="⬅️ Главное меню",
+            callback_data="home"
+        )
     ])
 
-    await c.message.edit_text(
-        "🌍 КАТАЛОГ",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    await call.message.edit_text(
+        "🛍 КАТАЛОГ\n\nВыбери товар:",
+        reply_markup=keyboard(rows)
     )
+    await call.answer()
 
 
-@dp.callback_query(F.data.startswith("item:"))
-async def item(c: CallbackQuery):
-    await c.answer()
+@dp.callback_query(F.data == "home")
+async def home(call: CallbackQuery):
+    await call.message.edit_text(
+        "✨ NUMBER SHOP\n\nВыбери раздел:",
+        reply_markup=main_keyboard()
+    )
+    await call.answer()
 
-    product_id = int(c.data.split(":")[1])
+
+@dp.callback_query(F.data.startswith("product:"))
+async def show_product(call: CallbackQuery):
+    product_id = int(call.data.split(":")[1])
 
     p = db.execute(
-        "SELECT * FROM products WHERE id=? AND active=1",
+        "SELECT * FROM products WHERE id = ? AND active = 1",
         (product_id,)
     ).fetchone()
 
-    if not p or not sales_open():
-        await c.message.edit_text("Товар недоступен.")
+    if not p:
+        await call.answer("Товар не найден", show_alert=True)
         return
 
-    await c.message.edit_text(
-        f"📦 {p['name']}\n"
-        f"💰 Цена: {p['price']} грн\n\n"
-        "Нажмите, чтобы оставить заявку.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="🛒 Заказать",
-                callback_data=f"buy:{product_id}"
-            )],
-            [InlineKeyboardButton(
-                text="⬅️ Назад",
-                callback_data="catalog"
-            )]
-        ])
+    text = (
+        f"📦 {p['name']}\n\n"
+        f"📝 {p['description']}\n\n"
+        f"⭐ Цена: {p['price']} Stars\n"
+        f"📊 В наличии: {p['stock']} шт."
     )
+
+    rows = []
+
+    if p["stock"] > 0:
+        rows.append([
+            InlineKeyboardButton(
+                text="⭐ Купить сейчас",
+                callback_data=f"buy:{p['id']}"
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data="catalog"
+        )
+    ])
+
+    await call.message.edit_text(
+        text,
+        reply_markup=keyboard(rows)
+    )
+    await call.answer()
 
 
 @dp.callback_query(F.data.startswith("buy:"))
-async def buy(c: CallbackQuery):
-    await c.answer("Создаю заявку...")
-
-    product_id = int(c.data.split(":")[1])
+async def buy(call: CallbackQuery):
+    product_id = int(call.data.split(":")[1])
 
     p = db.execute(
-        "SELECT * FROM products WHERE id=? AND active=1",
+        "SELECT * FROM products WHERE id = ? AND active = 1",
         (product_id,)
     ).fetchone()
 
-    if not p or not sales_open():
-        await c.message.answer("Товар сейчас недоступен.")
+    if not p or p["stock"] <= 0:
+        await call.answer(
+            "Товар закончился",
+            show_alert=True
+        )
         return
 
-    cur = db.execute(
-        """
-        INSERT INTO orders (user_id, product_id, product_name, status)
-        VALUES (?, ?, ?, 'pending')
-        """,
-        (c.from_user.id, p["id"], p["name"])
-    )
+    cursor = db.execute("""
+        INSERT INTO orders
+        (user_id, product_id, product_name, price, status, created_at)
+        VALUES (?, ?, ?, ?, 'pending', ?)
+    """, (
+        call.from_user.id,
+        p["id"],
+        p["name"],
+        p["price"],
+        datetime.now().isoformat()
+    ))
+
     db.commit()
+    order_id = cursor.lastrowid
 
-    order_id = cur.lastrowid
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(
-                text="✅ Есть",
-                callback_data=f"yes:{order_id}"
-            ),
-            InlineKeyboardButton(
-                text="❌ Нет",
-                callback_data=f"no:{order_id}"
+    await bot.send_invoice(
+        chat_id=call.from_user.id,
+        title=p["name"],
+        description=f"Заказ №{order_id}",
+        payload=f"order:{order_id}",
+        provider_token="",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label=p["name"],
+                amount=p["price"]
             )
         ]
-    ])
+    )
+
+    await call.answer("Счёт отправлен!")
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery):
+    try:
+        order_id = int(query.invoice_payload.split(":")[1])
+
+        order = db.execute("""
+            SELECT * FROM orders
+            WHERE id = ? AND user_id = ? AND status = 'pending'
+        """, (order_id, query.from_user.id)).fetchone()
+
+        if not order or query.currency != "XTR":
+            await query.answer(
+                ok=False,
+                error_message="Заказ недоступен."
+            )
+            return
+
+        if query.total_amount != order["price"]:
+            await query.answer(
+                ok=False,
+                error_message="Неверная сумма."
+            )
+            return
+
+        p = db.execute("""
+            SELECT stock FROM products
+            WHERE id = ? AND active = 1
+        """, (order["product_id"],)).fetchone()
+
+        if not p or p["stock"] <= 0:
+            await query.answer(
+                ok=False,
+                error_message="Товар закончился."
+            )
+            return
+
+        await query.answer(ok=True)
+
+    except Exception:
+        await query.answer(
+            ok=False,
+            error_message="Ошибка проверки заказа."
+        )
+
+
+@dp.message(F.successful_payment)
+async def payment_success(message: Message):
+    payload = message.successful_payment.invoice_payload
+
+    try:
+        order_id = int(payload.split(":")[1])
+    except Exception:
+        return
+
+    order = db.execute("""
+        SELECT * FROM orders
+        WHERE id = ? AND user_id = ? AND status = 'pending'
+    """, (order_id, message.from_user.id)).fetchone()
+
+    if not order:
+        await message.answer(
+            "Оплата получена. Обратись в поддержку."
+        )
+        return
+
+    db.execute("BEGIN IMMEDIATE")
+
+    p = db.execute("""
+        SELECT stock FROM products
+        WHERE id = ? AND active = 1
+    """, (order["product_id"],)).fetchone()
+
+    if not p or p["stock"] <= 0:
+        db.rollback()
+        await message.answer(
+            "Оплата получена, но товар требует проверки. "
+            "Напиши в поддержку."
+        )
+        return
+
+    db.execute("""
+        UPDATE products SET stock = stock - 1
+        WHERE id = ? AND stock > 0
+    """, (order["product_id"],))
+
+    db.execute("""
+        UPDATE orders SET status = 'paid'
+        WHERE id = ? AND status = 'pending'
+    """, (order_id,))
+
+    db.commit()
+
+    await message.answer(
+        f"✅ Оплата прошла!\n\n"
+        f"📦 Товар: {order['product_name']}\n"
+        f"🧾 Заказ: #{order_id}\n"
+        f"⭐ Оплачено: {order['price']} Stars\n\n"
+        f"Поддержка: {SUPPORT}"
+    )
 
     try:
         await bot.send_message(
             ADMIN_ID,
-            f"🔔 ЗАЯВКА №{order_id}\n\n"
-            f"📦 {p['name']}\n"
-            f"💰 {p['price']} грн\n"
-            f"👤 ID покупателя: {c.from_user.id}",
-            reply_markup=keyboard
+            f"💰 НОВЫЙ ЗАКАЗ\n\n"
+            f"Номер: #{order_id}\n"
+            f"Покупатель: {message.from_user.id}\n"
+            f"Товар: {order['product_name']}\n"
+            f"Оплата: {order['price']} Stars\n\n"
+            f"Команда: /done {order_id}"
         )
-    except Exception:
-        logging.exception("Не удалось отправить заявку админу")
-        await c.message.answer(
-            "Не удалось отправить заявку администратору. "
-            "Попробуйте позже."
-        )
-        return
-
-    await c.message.edit_text(
-        f"✅ Заявка №{order_id} отправлена!\n"
-        "Ожидайте проверки наличия."
-    )
+    except Exception as error:
+        print("Ошибка отправки админу:", error)
 
 
-@dp.callback_query(F.data.startswith("yes:"))
-async def yes(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
+@dp.callback_query(F.data == "profile")
+async def profile(call: CallbackQuery):
+    orders = db.execute("""
+        SELECT * FROM orders
+        WHERE user_id = ?
+        ORDER BY id DESC LIMIT 10
+    """, (call.from_user.id,)).fetchall()
 
-    order_id = int(c.data.split(":")[1])
+    text = "👤 МОЙ ПРОФИЛЬ\n\n"
 
-    row = db.execute(
-        "SELECT * FROM orders WHERE id=?",
-        (order_id,)
-    ).fetchone()
-
-    if not row or row["status"] != "pending":
-        await c.answer("Заявка уже обработана")
-        return
-
-    db.execute(
-        "UPDATE orders SET status='approved' WHERE id=?",
-        (order_id,)
-    )
-    db.commit()
-
-    await bot.send_message(
-        row["user_id"],
-        f"✅ Товар есть в наличии!\n"
-        f"📦 {row['product_name']}\n"
-        "Для оформления обратитесь в @gempip."
-    )
-
-    await c.message.edit_text(
-        f"✅ Заявка №{order_id}: наличие подтверждено."
-    )
-    await c.answer()
-
-
-@dp.callback_query(F.data.startswith("no:"))
-async def no(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
-
-    order_id = int(c.data.split(":")[1])
-
-    row = db.execute(
-        "SELECT * FROM orders WHERE id=?",
-        (order_id,)
-    ).fetchone()
-
-    if not row or row["status"] != "pending":
-        await c.answer("Заявка уже обработана")
-        return
-
-    db.execute(
-        "UPDATE orders SET status='rejected' WHERE id=?",
-        (order_id,)
-    )
-    db.commit()
-
-    await bot.send_message(
-        row["user_id"],
-        f"❌ Товара нет в наличии:\n{row['product_name']}"
-    )
-
-    await c.message.edit_text(
-        f"❌ Заявка №{order_id}: товара нет."
-    )
-    await c.answer()
-
-
-@dp.callback_query(F.data == "orders")
-async def my_orders(c: CallbackQuery):
-    await c.answer()
-
-    rows = db.execute(
-        "SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
-        (c.from_user.id,)
-    ).fetchall()
-
-    text = "📦 МОИ ЗАКАЗЫ\n\n"
-
-    if not rows:
-        text += "Заказов пока нет."
+    if not orders:
+        text += "У тебя пока нет заказов."
     else:
-        for r in rows:
+        text += "📋 Последние заказы:\n\n"
+
+        for order in orders:
             text += (
-                f"№{r['id']} — {r['product_name']}\n"
-                f"Статус: {r['status']}\n\n"
+                f"#{order['id']} — {order['product_name']}\n"
+                f"Статус: {order['status']}\n\n"
             )
 
-    await c.message.edit_text(
+    await call.message.edit_text(
         text,
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data="home")]
-        ])
+        reply_markup=keyboard([[
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="home"
+            )
+        ]])
     )
+    await call.answer()
 
 
-@dp.callback_query(F.data == "toggle")
-async def toggle(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
+@dp.message(Command("admin"))
+async def admin(message: Message):
+    if message.from_user.id != ADMIN_ID:
         return
 
-    new_value = "0" if sales_open() else "1"
+    products = db.execute(
+        "SELECT * FROM products ORDER BY id"
+    ).fetchall()
 
-    db.execute(
-        "UPDATE settings SET value=? WHERE key='sales_open'",
-        (new_value,)
-    )
-    db.commit()
+    text = "⚙️ АДМИН-ПАНЕЛЬ\n\n"
 
-    await c.answer("Настройки изменены")
-    await c.message.edit_text(
-        f"Продажи: {'ОТКРЫТЫ' if new_value == '1' else 'ЗАКРЫТЫ'}",
-        reply_markup=admin_menu()
-    )
+    for p in products:
+        text += (
+            f"ID: {p['id']}\n"
+            f"📦 {p['name']}\n"
+            f"⭐ Цена: {p['price']}\n"
+            f"📊 Остаток: {p['stock']}\n\n"
+        )
 
-
-@dp.callback_query(F.data == "add")
-async def add_start(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
-
-    await c.answer()
-    await c.message.answer(
-        "Чтобы добавить товар, отправь:\n"
-        "/add Название товара | Цена\n\n"
-        "Пример: /add SIM Канада | 500"
+    text += (
+        "Команды:\n"
+        "/stock ID КОЛИЧЕСТВО\n"
+        "/price ID ЦЕНА\n"
+        "/add Название|Описание|Цена|Количество\n"
+        "/done ID"
     )
 
+    await message.answer(text)
 
-@dp.message(Command("add"))
-async def add_product(message: Message):
-    if not is_admin(message.from_user.id):
+
+@dp.message(Command("stock"))
+async def change_stock(message: Message):
+    if message.from_user.id != ADMIN_ID:
         return
 
     try:
-        data = message.text[4:].strip()
-        name, price = data.rsplit("|", 1)
+        _, product_id, amount = message.text.split()
+        product_id = int(product_id)
+        amount = int(amount)
 
-        db.execute(
-            "INSERT INTO products (name, price) VALUES (?, ?)",
-            (name.strip(), int(price.strip()))
+        if amount < 0:
+            raise ValueError
+
+        cursor = db.execute(
+            "UPDATE products SET stock = ? WHERE id = ?",
+            (amount, product_id)
         )
         db.commit()
 
-        await message.answer("✅ Товар добавлен!")
+        await message.answer(
+            "✅ Остаток обновлён."
+            if cursor.rowcount else "Товар не найден."
+        )
 
     except Exception:
         await message.answer(
-            "Формат:\n/add Название | Цена"
+            "Формат: /stock ID КОЛИЧЕСТВО"
         )
-
-
-@dp.callback_query(F.data == "prices")
-async def prices(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
-
-    await c.answer()
-
-    rows = db.execute(
-        "SELECT * FROM products WHERE active=1"
-    ).fetchall()
-
-    buttons = [
-        [InlineKeyboardButton(
-            text=f"{p['name']} — {p['price']} грн",
-            callback_data=f"price:{p['id']}"
-        )]
-        for p in rows
-    ]
-
-    await c.message.answer(
-        "Выбери товар для изменения цены:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
-
-
-@dp.callback_query(F.data.startswith("price:"))
-async def price_select(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
-
-    await c.answer()
-    product_id = int(c.data.split(":")[1])
-
-    await c.message.answer(
-        f"Отправь новую цену командой:\n"
-        f"/price {product_id} 500"
-    )
 
 
 @dp.message(Command("price"))
 async def change_price(message: Message):
-    if not is_admin(message.from_user.id):
+    if message.from_user.id != ADMIN_ID:
         return
 
     try:
-        _, product_id, price = message.text.split()
+        _, product_id, amount = message.text.split()
+        product_id = int(product_id)
+        amount = int(amount)
 
-        db.execute(
-            "UPDATE products SET price=? WHERE id=?",
-            (int(price), int(product_id))
+        if amount <= 0:
+            raise ValueError
+
+        cursor = db.execute(
+            "UPDATE products SET price = ? WHERE id = ?",
+            (amount, product_id)
         )
         db.commit()
 
-        await message.answer("✅ Цена изменена!")
+        await message.answer(
+            "✅ Цена обновлена."
+            if cursor.rowcount else "Товар не найден."
+        )
 
     except Exception:
         await message.answer(
@@ -482,88 +485,78 @@ async def change_price(message: Message):
         )
 
 
-@dp.callback_query(F.data == "delete")
-async def delete_menu(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
+@dp.message(Command("add"))
+async def add_product(message: Message):
+    if message.from_user.id != ADMIN_ID:
         return
 
-    await c.answer()
+    try:
+        data = message.text.removeprefix("/add ").split("|")
 
-    rows = db.execute(
-        "SELECT * FROM products WHERE active=1"
-    ).fetchall()
+        if len(data) != 4:
+            raise ValueError
 
-    buttons = [
-        [InlineKeyboardButton(
-            text=f"🗑 {p['name']}",
-            callback_data=f"del:{p['id']}"
-        )]
-        for p in rows
-    ]
+        name, description, price, stock = data
 
-    await c.message.answer(
-        "Выбери товар для удаления:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-    )
+        price = int(price)
+        stock = int(stock)
+
+        if price <= 0 or stock < 0:
+            raise ValueError
+
+        db.execute("""
+            INSERT INTO products
+            (name, description, price, stock)
+            VALUES (?, ?, ?, ?)
+        """, (name.strip(), description.strip(), price, stock))
+
+        db.commit()
+        await message.answer("✅ Товар добавлен.")
+
+    except Exception:
+        await message.answer(
+            "Формат:\n"
+            "/add Название|Описание|Цена|Количество"
+        )
 
 
-@dp.callback_query(F.data.startswith("del:"))
-async def delete_product(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
+@dp.message(Command("done"))
+async def complete_order(message: Message):
+    if message.from_user.id != ADMIN_ID:
         return
 
-    product_id = int(c.data.split(":")[1])
+    try:
+        order_id = int(message.text.split()[1])
 
-    db.execute(
-        "UPDATE products SET active=0 WHERE id=?",
-        (product_id,)
-    )
-    db.commit()
+        order = db.execute("""
+            SELECT * FROM orders
+            WHERE id = ? AND status = 'paid'
+        """, (order_id,)).fetchone()
 
-    await c.answer("Товар удалён")
-    await c.message.edit_text("🗑 Товар удалён.")
+        if not order:
+            await message.answer("Оплаченный заказ не найден.")
+            return
 
+        db.execute("""
+            UPDATE orders SET status = 'done'
+            WHERE id = ?
+        """, (order_id,))
+        db.commit()
 
-@dp.callback_query(F.data == "allorders")
-async def all_orders(c: CallbackQuery):
-    if not is_admin(c.from_user.id):
-        await c.answer("Нет доступа", show_alert=True)
-        return
+        await bot.send_message(
+            order["user_id"],
+            f"✅ Заказ #{order_id} выполнен!"
+        )
 
-    await c.answer()
+        await message.answer("✅ Готово!")
 
-    rows = db.execute(
-        "SELECT * FROM orders ORDER BY id DESC LIMIT 20"
-    ).fetchall()
-
-    text = "📦 ПОСЛЕДНИЕ ЗАКАЗЫ\n\n"
-
-    if not rows:
-        text += "Заказов нет."
-    else:
-        for r in rows:
-            text += (
-                f"№{r['id']} | {r['product_name']}\n"
-                f"Покупатель: {r['user_id']}\n"
-                f"Статус: {r['status']}\n\n"
-            )
-
-    await c.message.answer(text)
+    except Exception:
+        await message.answer("Формат: /done ID")
 
 
 async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN")
-
-    logging.info("NUMBER SHOP запущен")
-
-    try:
-        await dp.start_polling(bot)
-    finally:
-        db.close()
-        await bot.session.close()
+    print("NUMBER SHOP запущен")
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
