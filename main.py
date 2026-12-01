@@ -1,106 +1,108 @@
 
 import asyncio
+import logging
 import os
 import sqlite3
-import logging
 
+from datetime import datetime
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup,
-    InlineKeyboardButton, LabeledPrice,
-    PreCheckoutQuery
+    InlineKeyboardButton, LabeledPrice, PreCheckoutQuery
 )
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 ADMIN_ID = 7021717575
+SUPPORT = "gempip"
 
 if not TOKEN:
-    raise RuntimeError("Добавь BOT_TOKEN в переменные хостинга")
+    raise RuntimeError("Укажи BOT_TOKEN в переменных хостинга")
 
 logging.basicConfig(level=logging.INFO)
 
 bot = Bot(TOKEN)
 dp = Dispatcher()
-
 db = sqlite3.connect("shop.db")
 db.row_factory = sqlite3.Row
 
+
 def init_db():
     db.execute("""
-        CREATE TABLE IF NOT EXISTS products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            price INTEGER NOT NULL,
-            stock INTEGER DEFAULT 0,
-            active INTEGER DEFAULT 1
-        )
-    """)
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        price INTEGER NOT NULL,
+        stock INTEGER DEFAULT 0,
+        active INTEGER DEFAULT 1
+    )""")
+
     db.execute("""
-        CREATE TABLE IF NOT EXISTS orders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            product_id INTEGER NOT NULL,
-            product_name TEXT NOT NULL,
-            price INTEGER NOT NULL,
-            status TEXT DEFAULT 'pending',
-            charge_id TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+    CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        product_name TEXT NOT NULL,
+        price INTEGER NOT NULL,
+        status TEXT DEFAULT 'pending',
+        charge_id TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )""")
+
     db.commit()
 
-    count = db.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-    if count == 0:
-        db.executemany(
-            "INSERT INTO products(name, description, price, stock) VALUES(?,?,?,?)",
-            [
-                ("Цифровой товар 1", "Демо-товар", 10, 100),
-                ("Цифровой товар 2", "Демо-товар", 20, 100),
-            ]
-        )
-        db.commit()
 
-def kb(rows):
+def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=t, callback_data=d) for t, d in row]
         for row in rows
     ])
 
-def main_kb(user_id):
+
+def menu(user_id):
     rows = [
         [("🛍 Каталог", "catalog")],
-        [("📦 Мои заказы", "orders")]
+        [("📦 Мои заказы", "orders")],
+        [("💬 Поддержка", "support")]
     ]
     if user_id == ADMIN_ID:
         rows.append([("⚙️ Админ-панель", "admin")])
-    return kb(rows)
+    return keyboard(rows)
+
 
 @dp.message(CommandStart())
 async def start(message: Message):
     await message.answer(
-        "Добро пожаловать в магазин!",
-        reply_markup=main_kb(message.from_user.id)
+        "Добро пожаловать в NUMBER SHOP!",
+        reply_markup=menu(message.from_user.id)
     )
+
 
 @dp.callback_query(F.data == "home")
 async def home(call: CallbackQuery):
     await call.answer()
     await call.message.answer(
         "Главное меню:",
-        reply_markup=main_kb(call.from_user.id)
+        reply_markup=menu(call.from_user.id)
     )
+
+
+@dp.callback_query(F.data == "support")
+async def support(call: CallbackQuery):
+    await call.answer()
+    await call.message.answer(f"💬 Поддержка: @{SUPPORT}")
+
 
 @dp.callback_query(F.data == "catalog")
 async def catalog(call: CallbackQuery):
     await call.answer()
     products = db.execute(
-        "SELECT * FROM products WHERE active=1 AND stock>0 ORDER BY id"
+        "SELECT * FROM products WHERE active=1 AND stock>0"
     ).fetchall()
 
     if not products:
-        await call.message.answer("Пока товаров нет.")
+        await call.message.answer("Сейчас товаров нет.")
         return
 
     for p in products:
@@ -109,10 +111,11 @@ async def catalog(call: CallbackQuery):
             f"{p['description']}\n"
             f"⭐ Цена: {p['price']} Stars\n"
             f"Остаток: {p['stock']}",
-            reply_markup=kb([
-                [(f"Купить за {p['price']} ⭐", f"buy:{p['id']}")]
+            reply_markup=keyboard([
+                [(f"Купить ⭐ {p['price']}", f"buy:{p['id']}")]
             ])
         )
+
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy(call: CallbackQuery):
@@ -148,23 +151,74 @@ async def buy(call: CallbackQuery):
         )
     except Exception:
         logging.exception("INVOICE ERROR")
-        await call.message.answer(
-            "Не удалось создать счёт. Проверь Logs на хостинге."
+        await call.message.answer("Ошибка создания счёта. Обратись в поддержку.")
+
+
+@dp.callback_query(F.data.startswith("cancel:"))
+async def cancel_order(call: CallbackQuery):
+    await call.answer()
+    order_id = int(call.data.split(":")[1])
+
+    order = db.execute(
+        "SELECT * FROM orders WHERE id=? AND user_id=?",
+        (order_id, call.from_user.id)
+    ).fetchone()
+
+    if not order or order["status"] != "pending":
+        await call.message.answer("Этот заказ уже нельзя отменить.")
+        return
+
+    db.execute(
+        "UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'",
+        (order_id,)
+    )
+    db.commit()
+    await call.message.answer(f"❌ Заказ #{order_id} отменён.")
+
+
+@dp.callback_query(F.data == "orders")
+async def orders(call: CallbackQuery):
+    await call.answer()
+    rows = db.execute(
+        "SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 20",
+        (call.from_user.id,)
+    ).fetchall()
+
+    if not rows:
+        await call.message.answer("Заказов пока нет.")
+        return
+
+    for o in rows:
+        text = (
+            f"📦 Заказ #{o['id']}\n"
+            f"Товар: {o['product_name']}\n"
+            f"Цена: {o['price']} ⭐\n"
+            f"Статус: {o['status']}\n"
+            f"Дата: {o['created_at']}"
         )
+        buttons = []
+        if o["status"] == "pending":
+            buttons.append([("❌ Отменить заказ", f"cancel:{o['id']}")])
+        await call.message.answer(
+            text,
+            reply_markup=keyboard(buttons) if buttons else None
+        )
+
 
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
     try:
         order_id = int(query.invoice_payload.split(":")[1])
         order = db.execute(
-            "SELECT * FROM orders WHERE id=? AND user_id=? AND status='pending'",
+            """SELECT * FROM orders
+            WHERE id=? AND user_id=? AND status='pending'""",
             (order_id, query.from_user.id)
         ).fetchone()
 
         if not order:
             await query.answer(
                 ok=False,
-                error_message="Заказ не найден или уже обработан."
+                error_message="Заказ отменён или не найден."
             )
             return
 
@@ -176,21 +230,25 @@ async def pre_checkout(query: PreCheckoutQuery):
             error_message="Ошибка проверки заказа."
         )
 
-@dp.message(F.successful_payment)
-async def successful_payment(message: Message):
-    payment = message.successful_payment
-    try:
-        order_id = int(payment.invoice_payload.split(":")[1])
 
+@dp.message(F.successful_payment)
+async def payment(message: Message):
+    payment = message.successful_payment
+    order_id = int(payment.invoice_payload.split(":")[1])
+
+    try:
         db.execute("BEGIN IMMEDIATE")
         order = db.execute(
-            "SELECT * FROM orders WHERE id=? AND user_id=? AND status='pending'",
+            """SELECT * FROM orders
+            WHERE id=? AND user_id=? AND status='pending'""",
             (order_id, message.from_user.id)
         ).fetchone()
 
         if not order:
             db.rollback()
-            await message.answer("Платёж получен, заказ требует проверки админом.")
+            await message.answer(
+                "Платёж получен. Заказ требует проверки администратором."
+            )
             return
 
         product = db.execute(
@@ -201,16 +259,15 @@ async def successful_payment(message: Message):
         if not product or product["stock"] <= 0:
             db.rollback()
             await message.answer(
-                "Платёж получен, но товар закончился. Напиши в поддержку магазина."
+                "Оплата получена, но товар закончился. Обратись в поддержку."
             )
             await bot.send_message(
-                ADMIN_ID,
-                f"⚠️ Заказ #{order_id}: оплата получена, но товара нет."
+                ADMIN_ID, f"⚠️ Заказ #{order_id}: проверь остаток товара."
             )
             return
 
         db.execute(
-            "UPDATE products SET stock=stock-1 WHERE id=? AND stock>0",
+            "UPDATE products SET stock=stock-1 WHERE id=?",
             (order["product_id"],)
         )
         db.execute(
@@ -221,46 +278,22 @@ async def successful_payment(message: Message):
         db.commit()
 
         await message.answer(
-            f"✅ Оплата прошла!\nЗаказ #{order_id}\n"
-            "Администратор скоро обработает заказ."
+            f"✅ Оплата получена!\nЗаказ #{order_id}\nОжидай обработки."
         )
         await bot.send_message(
             ADMIN_ID,
-            f"💰 Новая оплата!\n"
-            f"Заказ: #{order_id}\n"
+            f"💰 Новая оплата!\nЗаказ #{order_id}\n"
             f"Товар: {order['product_name']}\n"
-            f"Сумма: {order['price']} ⭐\n"
             f"Покупатель: {message.from_user.id}",
-            reply_markup=kb([
-                [( "✅ Выполнен", f"done:{order_id}")]
+            reply_markup=keyboard([
+                [("✅ Выполнен", f"done:{order_id}")]
             ])
         )
     except Exception:
         db.rollback()
         logging.exception("PAYMENT ERROR")
-        await message.answer(
-            "Платёж получен, но обработка заказа задерживается. Администратор проверит его."
-        )
+        await message.answer("Платёж получен, администратор проверит заказ.")
 
-@dp.callback_query(F.data == "orders")
-async def orders(call: CallbackQuery):
-    await call.answer()
-    rows = db.execute(
-        "SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10",
-        (call.from_user.id,)
-    ).fetchall()
-
-    if not rows:
-        await call.message.answer("У тебя пока нет заказов.")
-        return
-
-    text = "📦 Твои заказы:\n\n"
-    for o in rows:
-        text += (
-            f"#{o['id']} — {o['product_name']}\n"
-            f"{o['price']} ⭐ | {o['status']}\n\n"
-        )
-    await call.message.answer(text)
 
 @dp.callback_query(F.data == "admin")
 async def admin(call: CallbackQuery):
@@ -269,32 +302,26 @@ async def admin(call: CallbackQuery):
         return
 
     await call.answer()
-    try:
-        products = db.execute(
-            "SELECT * FROM products ORDER BY id"
-        ).fetchall()
-        pending = db.execute(
-            "SELECT COUNT(*) FROM orders WHERE status='paid'"
-        ).fetchone()[0]
+    products = db.execute(
+        "SELECT * FROM products ORDER BY id"
+    ).fetchall()
 
-        text = f"⚙️ АДМИН-ПАНЕЛЬ\nОплаченных заказов: {pending}\n\n"
-        for p in products:
-            text += (
-                f"#{p['id']} {p['name']}\n"
-                f"Цена: {p['price']} ⭐ | Остаток: {p['stock']}\n\n"
-            )
-
-        await call.message.answer(
-            text,
-            reply_markup=kb([
-                [("📦 Все заказы", "admin_orders")],
-                [("➕ Добавить товар", "help_add")],
-                [("⬅️ Назад", "home")]
-            ])
+    text = "⚙️ АДМИН-ПАНЕЛЬ\n\n"
+    for p in products:
+        text += (
+            f"#{p['id']} {p['name']}\n"
+            f"Цена: {p['price']} ⭐ | Остаток: {p['stock']}\n\n"
         )
-    except Exception:
-        logging.exception("ADMIN PANEL ERROR")
-        await call.message.answer("Ошибка админ-панели. Проверь Logs.")
+
+    await call.message.answer(
+        text or "Товаров нет.",
+        reply_markup=keyboard([
+            [("📋 Заказы", "admin_orders")],
+            [("➕ Как добавить товар", "add_help")],
+            [("⬅️ Назад", "home")]
+        ])
+    )
+
 
 @dp.callback_query(F.data == "admin_orders")
 async def admin_orders(call: CallbackQuery):
@@ -320,6 +347,7 @@ async def admin_orders(call: CallbackQuery):
             f"Статус: {o['status']}"
         )
 
+
 @dp.callback_query(F.data.startswith("done:"))
 async def done(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
@@ -334,7 +362,7 @@ async def done(call: CallbackQuery):
     ).fetchone()
 
     if not order:
-        await call.message.answer("Заказ не найден или уже выполнен.")
+        await call.message.answer("Заказ не найден или уже обработан.")
         return
 
     db.execute(
@@ -344,24 +372,25 @@ async def done(call: CallbackQuery):
     db.commit()
 
     await bot.send_message(
-        order["user_id"],
-        f"✅ Заказ #{order_id} выполнен!"
+        order["user_id"], f"✅ Заказ #{order_id} выполнен!"
     )
-    await call.message.answer(f"Заказ #{order_id} отмечен выполненным.")
+    await call.message.answer("Заказ отмечен выполненным.")
 
-@dp.callback_query(F.data == "help_add")
-async def help_add(call: CallbackQuery):
+
+@dp.callback_query(F.data == "add_help")
+async def add_help(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа", show_alert=True)
         return
 
     await call.answer()
     await call.message.answer(
-        "Для добавления товара используй команду:\n"
+        "Добавление товара:\n"
         "/add Название | Описание | ЦенаВStars | Остаток\n\n"
         "Пример:\n"
-        "/add Наклейки | Набор наклеек | 10 | 50"
+        "/add SIM-карта | Обычная связь | 50 | 10"
     )
+
 
 @dp.message(Command("add"))
 async def add_product(message: Message):
@@ -369,12 +398,12 @@ async def add_product(message: Message):
         return
 
     try:
-        data = message.text[4:].strip().split("|")
-        if len(data) != 4:
+        parts = message.text[4:].split("|")
+        if len(parts) != 4:
             raise ValueError()
 
-        name, description = data[0].strip(), data[1].strip()
-        price, stock = int(data[2]), int(data[3])
+        name, description = parts[0].strip(), parts[1].strip()
+        price, stock = int(parts[2]), int(parts[3])
 
         if not name or price < 1 or stock < 0:
             raise ValueError()
@@ -385,14 +414,15 @@ async def add_product(message: Message):
             (name, description, price, stock)
         )
         db.commit()
-        await message.answer("✅ Товар добавлен!")
+        await message.answer("✅ Товар добавлен в каталог!")
     except ValueError:
         await message.answer(
             "Формат:\n/add Название | Описание | Цена | Остаток"
         )
 
+
 @dp.message(Command("stock"))
-async def stock(message: Message):
+async def change_stock(message: Message):
     if message.from_user.id != ADMIN_ID:
         return
 
@@ -401,19 +431,25 @@ async def stock(message: Message):
         if amount < 0:
             raise ValueError()
 
-        db.execute(
+        cursor = db.execute(
             "UPDATE products SET stock=? WHERE id=?",
             (amount, product_id)
         )
         db.commit()
-        await message.answer("✅ Остаток обновлён.")
+
+        if cursor.rowcount:
+            await message.answer("✅ Остаток обновлён.")
+        else:
+            await message.answer("Товар с таким ID не найден.")
     except Exception:
         await message.answer("Формат: /stock ID количество")
 
+
 async def main():
     init_db()
-    logging.info("BOT STARTED")
+    logging.info("NUMBER SHOP STARTED")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
