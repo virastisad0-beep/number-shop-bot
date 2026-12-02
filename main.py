@@ -23,7 +23,7 @@ from aiogram.types import (
 # ==================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = {
+ADMIN_IDS = {7021717575}
     int(x.strip())
     for x in os.getenv("ADMINS", "").split(",")
     if x.strip().isdigit()
