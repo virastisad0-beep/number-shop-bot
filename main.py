@@ -23,11 +23,9 @@ from aiogram.types import (
 # ==================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+
+# ID администратора уже прописан
 ADMIN_IDS = {7021717575}
-    int(x.strip())
-    for x in os.getenv("ADMINS", "").split(",")
-    if x.strip().isdigit()
-}
 
 SUPPORT = os.getenv("SUPPORT", "gempip")
 DB_NAME = "shop.db"
@@ -89,7 +87,6 @@ def init_db():
 
 
 def release_old_reservations():
-    """Освобождает неоплаченные номера, зарезервированные более 15 минут назад."""
     limit = (
         datetime.now(timezone.utc) - timedelta(minutes=15)
     ).isoformat()
@@ -161,7 +158,6 @@ def create_order(user_id, country):
 
 
 def reserve_number(order_id, country_id):
-    """Атомарно резервирует один свободный номер для заказа."""
     with db_connect() as db:
         db.execute("BEGIN IMMEDIATE")
 
@@ -912,7 +908,10 @@ async def deliver_start(call: CallbackQuery, state: FSMContext):
     order = get_order(order_id)
 
     if not order or order["status"] != "paid":
-        await call.answer("Заказ не найден или уже обрабатывается.", show_alert=True)
+        await call.answer(
+            "Заказ не найден или уже обрабатывается.",
+            show_alert=True
+        )
         return
 
     await state.update_data(deliver_order_id=order_id)
@@ -1139,10 +1138,9 @@ async def stats_menu(call: CallbackQuery):
 
 async def main():
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN.")
-
-    if not ADMIN_IDS:
-        raise RuntimeError("Не задан ADMINS. Укажите Telegram ID администратора.")
+        raise RuntimeError(
+            "Не задан BOT_TOKEN. Добавьте токен в переменные FadeHost."
+        )
 
     init_db()
 
@@ -1151,6 +1149,7 @@ async def main():
     dp.include_router(router)
 
     logging.info("Bot started")
+
     try:
         await dp.start_polling(bot)
     finally:
