@@ -1,4 +1,3 @@
-
 import asyncio
 import logging
 import os
@@ -164,7 +163,6 @@ def init_db():
         )
     """)
 
-    # Балансы пользователей
     conn.execute("""
         CREATE TABLE IF NOT EXISTS wallets (
             user_id INTEGER PRIMARY KEY,
@@ -172,7 +170,6 @@ def init_db():
         )
     """)
 
-    # История всех движений баланса
     conn.execute("""
         CREATE TABLE IF NOT EXISTS wallet_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,7 +183,6 @@ def init_db():
         )
     """)
 
-    # Заявки на пополнение
     conn.execute("""
         CREATE TABLE IF NOT EXISTS topup_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -394,7 +390,8 @@ async def home(callback: CallbackQuery, state: FSMContext):
 # =====================================================
 
 @router.callback_query(F.data == "wallet")
-async def wallet_page(callback: CallbackQuery):
+async def wallet_page(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     balance = get_balance(callback.from_user.id)
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -448,26 +445,7 @@ async def wallet_history(callback: CallbackQuery):
 
 @router.callback_query(F.data == "topup_start")
 async def topup_start(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(UserStates.topup_amount)
-    await callback.message.edit_text(
-        "💰 Введите сумму, которую хотите пополнить.\n\n"
-        "Например: 100",
-        reply_markup=back_keyboard()
-    )
-
-
-@router.message(UserStates.topup_amount)
-async def topup_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.isdigit():
-        await message.answer("Введите сумму числом.")
-        return
-
-    amount = int(message.text)
-    if amount < 1 or amount > 100000:
-        await message.answer("Введите сумму от 1 до 100000 ⭐.")
-        return
-
-    await state.update_data(topup_amount=amount)
+    await state.clear()
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎁 Подарок", callback_data="topup_method_gift")],
@@ -475,46 +453,221 @@ async def topup_amount(message: Message, state: FSMContext):
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="wallet")]
     ])
 
-    await state.clear()
-    await message.answer(
-        f"Сумма заявки: {stars(amount)}\n\n"
+    await callback.message.edit_text(
+        "💰 **Пополнение баланса**\n\n"
         "Выберите способ пополнения:",
+        reply_markup=keyboard,
+        parse_mode="Markdown"
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.in_({
+    "topup_method_gift",
+    "topup_method_transfer"
+}))
+async def topup_method(callback: CallbackQuery, state: FSMContext):
+    if callback.data == "topup_method_gift":
+        method = "Подарок"
+        method_text = "🎁 Подарок"
+    else:
+        method = "Перевод Stars"
+        method_text = "⭐ Перевод Stars"
+
+    await state.clear()
+    await state.update_data(topup_method=method)
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="💬 Написать администратору",
+            url=f"https://t.me/{SUPPORT_USERNAME.lstrip('@')}"
+        )],
+        [InlineKeyboardButton(
+            text="✅ Я отправил",
+            callback_data="topup_sent"
+        )],
+        [InlineKeyboardButton(
+            text="⬅️ Назад",
+            callback_data="topup_start"
+        )]
+    ])
+
+    await callback.message.edit_text(
+        f"Вы выбрали: {method_text}\n\n"
+        f"Для пополнения напишите администратору {SUPPORT_USERNAME} "
+        "и отправьте выбранный способ оплаты.\n\n"
+        "После отправки вернитесь в бот и нажмите кнопку «Я отправил».\n\n"
+        "⚠️ Баланс будет пополнен только после проверки оплаты администратором.",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "topup_sent")
+async def topup_sent(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    method = data.get("topup_method")
+
+    if not method:
+        await callback.answer(
+            "Сначала выберите способ пополнения.",
+            show_alert=True
+        )
+        return
+
+    await state.set_state(UserStates.topup_amount)
+
+    await callback.message.edit_text(
+        f"✅ Способ пополнения: {method}\n\n"
+        "Введите сумму, которую вы отправили, числом.\n\n"
+        "Например: 100"
+    )
+    await callback.answer()
+
+
+@router.message(UserStates.topup_amount)
+async def topup_amount(message: Message, state: FSMContext):
+    if not message.text or not message.text.isdigit():
+        await message.answer("Введите сумму только числом.")
+        return
+
+    amount = int(message.text)
+
+    if amount < 1 or amount > 100000:
+        await message.answer("Введите сумму от 1 до 100000 ⭐.")
+        return
+
+    data = await state.get_data()
+    method = data.get("topup_method")
+
+    if not method:
+        await state.clear()
+        await message.answer(
+            "Заявка сброшена. Начните пополнение заново.",
+            reply_markup=main_keyboard(message.from_user.id)
+        )
+        return
+
+    await state.update_data(topup_amount=amount)
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📨 Создать заявку",
+            callback_data="topup_create"
+        )],
+        [InlineKeyboardButton(
+            text="❌ Отмена",
+            callback_data="wallet"
+        )]
+    ])
+
+    await message.answer(
+        "📋 Проверьте данные заявки:\n\n"
+        f"Способ: {method}\n"
+        f"Сумма: {stars(amount)}\n\n"
+        "Если всё правильно, нажмите «Создать заявку».",
         reply_markup=keyboard
     )
 
 
-async def create_topup(callback: CallbackQuery, method):
-    # Сумма передаётся в callback после выбора метода через отдельное сообщение.
-    # Поэтому запрашиваем сумму повторно, если её нет в сообщении.
-    await callback.message.answer(
-        "Введите сумму пополнения числом:",
-        reply_markup=back_keyboard()
-    )
+@router.callback_query(F.data == "topup_create")
+async def topup_create(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
 
+    method = data.get("topup_method")
+    amount = data.get("topup_amount")
 
-@router.callback_query(F.data.in_({"topup_method_gift", "topup_method_transfer"}))
-async def topup_method(callback: CallbackQuery):
-    method = "Подарок" if callback.data.endswith("gift") else "Перевод Stars"
+    if not method or not amount:
+        await state.clear()
+        await callback.answer(
+            "Данные заявки не найдены. Начните заново.",
+            show_alert=True
+        )
+        return
+
+    user_id = callback.from_user.id
+
+    conn = db()
+    try:
+        cursor = conn.execute("""
+            INSERT INTO topup_requests
+            (
+                user_id,
+                requested_amount,
+                credited_amount,
+                method,
+                status,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', ?)
+        """, (
+            user_id,
+            amount,
+            amount,
+            method,
+            datetime.now().isoformat()
+        ))
+
+        request_id = cursor.lastrowid
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        logging.exception("Ошибка создания заявки на пополнение")
+        await callback.answer(
+            "Не удалось создать заявку. Попробуйте позже.",
+            show_alert=True
+        )
+        return
+
+    finally:
+        conn.close()
+
+    await state.clear()
 
     await callback.message.edit_text(
-        f"Выбран способ: {method}\n\n"
-        f"Для пополнения напишите администратору {SUPPORT_USERNAME}.\n"
-        "После отправки перевода или подарка вернитесь сюда и создайте заявку.\n\n"
-        "Важно: заявка не подтверждает оплату автоматически. "
-        "Администратор проверит поступление вручную.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Я отправил, создать заявку", callback_data=f"topup_confirm_{'gift' if method == 'Подарок' else 'transfer'}")],
-            [InlineKeyboardButton(text="⬅️ В меню", callback_data="wallet")]
-        ])
+        "✅ Заявка успешно создана!\n\n"
+        f"Номер заявки: #{request_id}\n"
+        f"Способ: {method}\n"
+        f"Сумма: {stars(amount)}\n\n"
+        "Администратор проверит оплату и обработает заявку.\n"
+        "После подтверждения средства поступят на ваш баланс."
     )
 
+    username = (
+        f"@{callback.from_user.username}"
+        if callback.from_user.username
+        else "Нет username"
+    )
 
-@router.callback_query(F.data.regexp(r"^topup_confirm_(gift|transfer)$"))
-async def topup_confirm_start(callback: CallbackQuery, state: FSMContext):
-    method = "Подарок" if callback.data.endswith("gift") else "Перевод Stars"
-    await state.update_data(topup_method=method)
-    await state.set_state(UserStates.topup_amount)
-    await callback.message.answer("Введите сумму, которую вы отправили, числом:")
+    admin_keyboard_markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"📥 Открыть заявку #{request_id}",
+            callback_data=f"topup_view_{request_id}"
+        )]
+    ])
+
+    for admin_id in ADMIN_IDS:
+        try:
+            await callback.bot.send_message(
+                admin_id,
+                "📥 НОВАЯ ЗАЯВКА НА ПОПОЛНЕНИЕ\n\n"
+                f"Заявка: #{request_id}\n"
+                f"Пользователь: {callback.from_user.full_name}\n"
+                f"Username: {username}\n"
+                f"ID: {user_id}\n"
+                f"Способ: {method}\n"
+                f"Запрошено: {stars(amount)}\n"
+                f"Будет зачислено: {stars(amount)}\n"
+                "Статус: Ожидает проверки",
+                reply_markup=admin_keyboard_markup
+            )
+        except Exception:
+            logging.exception(
+                "Не удалось отправить администратору новую заявку"
+            )
+
+    await callback.answer("Заявка создана!")
 
 
 # =====================================================
@@ -631,19 +784,29 @@ async def topup_edit_finish(message: Message, state: FSMContext):
 
     data = await state.get_data()
     request_id = data["topup_edit_id"]
+    new_amount = int(message.text)
 
     conn = db()
-    conn.execute("""
+    cursor = conn.execute("""
         UPDATE topup_requests
         SET credited_amount = ?
         WHERE id = ? AND status = 'pending'
-    """, (int(message.text), request_id))
+    """, (new_amount, request_id))
     conn.commit()
     conn.close()
 
     await state.clear()
+
+    if cursor.rowcount == 0:
+        await message.answer(
+            "Заявка не найдена или уже обработана.",
+            reply_markup=admin_keyboard()
+        )
+        return
+
     await message.answer(
-        f"✅ Сумма зачисления для заявки #{request_id} изменена.",
+        f"✅ Сумма зачисления для заявки #{request_id} изменена на "
+        f"{stars(new_amount)}.",
         reply_markup=admin_keyboard()
     )
 
@@ -1396,10 +1559,11 @@ async def balance_manual_user(message: Message, state: FSMContext):
         return
 
     await state.update_data(balance_user_id=int(message.text))
+    await state.update_data(balance_operation="add")
     await state.set_state(AdminStates.balance_amount)
     await message.answer(
-        "Введите сумму. Для начисления укажите положительное число, "
-        "для списания нажмите кнопку списания в карточке пользователя."
+        "Введите сумму. Для начисления укажите положительное число. "
+        "Для списания откройте карточку пользователя и нажмите кнопку списания."
     )
 
 
@@ -1413,7 +1577,6 @@ async def balance_manual_amount(message: Message, state: FSMContext):
 
     data = await state.get_data()
     user_id = data["balance_user_id"]
-    operation = data.get("balance_operation", "add")
     amount = int(message.text)
 
     await state.update_data(balance_amount=amount)
@@ -1737,7 +1900,6 @@ async def cancel_order(callback: CallbackQuery):
             await callback.answer("Заказ уже закрыт.", show_alert=True)
             return
 
-        # Возвращаем деньги только за заказ, оплаченный внутренним балансом.
         if (
             order["payment_method"] == "wallet"
             and not order["wallet_refunded"]
@@ -1901,7 +2063,6 @@ async def country_stock_handler(message: Message, state: FSMContext):
     data = await state.get_data()
     stock = int(message.text)
 
-    # Если пришли из создания страны
     if "country_name" in data:
         conn = db()
         conn.execute("""
@@ -1926,7 +2087,6 @@ async def country_stock_handler(message: Message, state: FSMContext):
         )
         return
 
-    # Если пришли из изменения остатка
     country_id = data.get("stock_country_id")
     if country_id:
         conn = db()
