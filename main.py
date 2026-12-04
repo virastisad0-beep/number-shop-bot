@@ -28,6 +28,9 @@ CHANNEL = "@NumberShop_Official"
 CHANNEL_LINK = "https://t.me/NumberShop_Official"
 SUPPORT_USERNAME = "@gempip"
 
+REVIEWS_CHANNEL = "@NumberShop_otzovi"
+REVIEWS_LINK = "https://t.me/NumberShop_otzovi"
+
 DB_NAME = "shop.db"
 
 logging.basicConfig(level=logging.INFO)
@@ -68,6 +71,7 @@ class UserStates(StatesGroup):
     support_message = State()
     promo_input = State()
     topup_amount = State()
+    review_text = State()
 
 
 # =====================================================
@@ -197,6 +201,16 @@ def init_db():
         )
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shop_reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            order_id INTEGER,
+            review TEXT NOT NULL,
+            created_at TEXT
+        )
+    """)
+
     add_column(conn, "shop_orders", "payment_method", "TEXT")
     add_column(conn, "shop_orders", "wallet_refunded", "INTEGER DEFAULT 0")
 
@@ -282,12 +296,13 @@ def main_keyboard(user_id):
     builder.button(text="📦 Мои заказы", callback_data="my_orders")
     builder.button(text="🎟 Промокод", callback_data="promo")
     builder.button(text="💬 Поддержка", callback_data="support")
+    builder.button(text="⭐ Отзывы", callback_data="reviews")
     builder.button(text="📢 Наш канал", url=CHANNEL_LINK)
 
     if is_admin(user_id):
         builder.button(text="⚙️ Админ-панель", callback_data="admin")
 
-    builder.adjust(2, 2, 2, 1)
+    builder.adjust(2, 2, 2, 1, 1)
     return builder.as_markup()
 
 
@@ -325,6 +340,146 @@ async def show_home(message, user_id):
     await message.answer(
         "🏠 Главное меню:",
         reply_markup=main_keyboard(user_id)
+    )
+
+
+# =====================================================
+# ОТЗЫВЫ
+# =====================================================
+
+@router.callback_query(F.data == "reviews")
+async def reviews_page(callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="👀 Посмотреть отзывы",
+                url=REVIEWS_LINK
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="✍️ Оставить отзыв",
+                callback_data="review_start"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад",
+                callback_data="home"
+            )
+        ]
+    ])
+
+    await callback.message.edit_text(
+        "⭐ Отзывы NumberShop\n\n"
+        "Здесь вы можете посмотреть отзывы покупателей "
+        "или оставить свой отзыв о нашем магазине.",
+        reply_markup=keyboard
+    )
+    await callback.answer()
+
+
+async def begin_review(callback: CallbackQuery, state: FSMContext, order_id=None):
+    await state.clear()
+
+    await state.update_data(review_order_id=order_id)
+    await state.set_state(UserStates.review_text)
+
+    await callback.message.answer(
+        "⭐ Напишите свой отзыв о нашем магазине.\n\n"
+        "Ваш отзыв будет опубликован в канале отзывов "
+        "с вашим именем и username."
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data == "review_start")
+async def review_start(callback: CallbackQuery, state: FSMContext):
+    await begin_review(callback, state)
+
+
+@router.callback_query(F.data.regexp(r"^review_order_[0-9]+$"))
+async def review_order_start(callback: CallbackQuery, state: FSMContext):
+    order_id = int(callback.data.split("_")[2])
+    order = get_order(order_id)
+
+    if not order or order["user_id"] != callback.from_user.id:
+        await callback.answer(
+            "Заказ не найден.",
+            show_alert=True
+        )
+        return
+
+    if order["status"] not in ("delivered", "completed"):
+        await callback.answer(
+            "Оставить отзыв можно после выдачи номера.",
+            show_alert=True
+        )
+        return
+
+    await begin_review(callback, state, order_id)
+
+
+@router.message(UserStates.review_text)
+async def review_receive(message: Message, state: FSMContext):
+    if not message.text or not message.text.strip():
+        await message.answer("Напишите отзыв текстом.")
+        return
+
+    review_text = message.text.strip()
+
+    if len(review_text) > 1500:
+        await message.answer(
+            "Отзыв слишком длинный. Максимум 1500 символов."
+        )
+        return
+
+    data = await state.get_data()
+    order_id = data.get("review_order_id")
+    user = message.from_user
+
+    username = f"@{user.username}" if user.username else "Не указан"
+
+    review_message = (
+        "⭐ НОВЫЙ ОТЗЫВ NUMBER SHOP\n\n"
+        f"👤 Покупатель: {user.full_name}\n"
+        f"🔗 Username: {username}\n\n"
+        f"💬 Отзыв:\n{review_text}"
+    )
+
+    try:
+        await message.bot.send_message(
+            REVIEWS_CHANNEL,
+            review_message
+        )
+    except Exception:
+        logging.exception("Не удалось опубликовать отзыв")
+        await message.answer(
+            "❌ Не удалось отправить отзыв в канал.\n"
+            "Попробуйте ещё раз немного позже."
+        )
+        return
+
+    conn = db()
+    conn.execute("""
+        INSERT INTO shop_reviews
+        (user_id, order_id, review, created_at)
+        VALUES (?, ?, ?, ?)
+    """, (
+        user.id,
+        order_id,
+        review_text,
+        datetime.now().isoformat()
+    ))
+    conn.commit()
+    conn.close()
+
+    await state.clear()
+
+    await message.answer(
+        "❤️ Спасибо за ваш отзыв!\n\n"
+        "Нам очень приятно, что вы выбрали NumberShop."
     )
 
 
@@ -1858,15 +2013,45 @@ async def deliver_text(message: Message, state: FSMContext):
     conn.close()
 
     try:
+        # Первое сообщение: заголовок и твой текст.
         await message.bot.send_message(
             order["user_id"],
-            "✅ Ваш заказ сделан!\n\n"
-            f"{custom_text}\n\n"
-            "Ждём вас ещё раз!"
+            "✅ Номер заказа выполнен!\n\n"
+            f"{custom_text}"
         )
-        await message.answer(f"✅ Сообщение отправлено по заказу #{order_id}.")
+
+        # Второе сообщение: кнопка отзыва.
+        review_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⭐ Оставить отзыв",
+                    callback_data=f"review_order_{order_id}"
+                )
+            ]
+        ])
+
+        await message.bot.send_message(
+            order["user_id"],
+            "Будем очень благодарны, если вы оставите отзыв о магазине ❤️",
+            reply_markup=review_keyboard
+        )
+
+        # Третье сообщение: финальная фраза.
+        await message.bot.send_message(
+            order["user_id"],
+            "Ждём вас ещё раз! ❤️"
+        )
+
+        await message.answer(
+            f"✅ Сообщение отправлено по заказу #{order_id}."
+        )
+
     except Exception:
-        await message.answer("Не удалось отправить сообщение покупателю.")
+        logging.exception("Не удалось отправить финальное сообщение")
+        await message.answer(
+            "❌ Не удалось отправить одно из сообщений покупателю. "
+            "Проверьте, может ли бот писать этому пользователю."
+        )
 
     await state.clear()
 
