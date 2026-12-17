@@ -228,6 +228,20 @@ def init_db():
         )
     """)
 
+    # Миграция users: старая версия базы могла иметь другую структуру.
+    # Не удаляем старую таблицу: если в ней нет Telegram user_id,
+    # переименовываем её в users_legacy_* и создаём новую корректную.
+    users_info = conn.execute("PRAGMA table_info(users)").fetchall()
+    users_columns = {row["name"] for row in users_info}
+
+    if users_info and "user_id" not in users_columns:
+        legacy_name = "users_legacy_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+        conn.execute(f'ALTER TABLE users RENAME TO "{legacy_name}"')
+        logging.warning(
+            "Старая таблица users не содержит user_id; сохранена как %s",
+            legacy_name
+        )
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
@@ -238,6 +252,14 @@ def init_db():
             blocked INTEGER NOT NULL DEFAULT 0
         )
     """)
+
+    # Если таблица users существовала с user_id, но без новых полей,
+    # добавляем недостающие поля без удаления существующих записей.
+    add_column(conn, "users", "username", "TEXT")
+    add_column(conn, "users", "full_name", "TEXT")
+    add_column(conn, "users", "referrer_id", "INTEGER")
+    add_column(conn, "users", "notify", "INTEGER NOT NULL DEFAULT 1")
+    add_column(conn, "users", "blocked", "INTEGER NOT NULL DEFAULT 0")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS settings (
