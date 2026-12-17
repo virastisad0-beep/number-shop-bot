@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import secrets
 import sqlite3
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -35,6 +37,7 @@ DB_NAME = "shop.db"
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
+TASKS = set()  # фоновые рассылки
 
 
 # =====================================================
@@ -66,6 +69,10 @@ class AdminStates(StatesGroup):
 
     user_search = State()
 
+    bonus_amount = State()
+    broadcast = State()
+    broadcast_confirm = State()
+
 
 class UserStates(StatesGroup):
     support_message = State()
@@ -83,6 +90,16 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
+
+
+def query(sql, params=()):
+    conn = db()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
 
 
 def add_column(conn, table, column, definition):
@@ -211,8 +228,51 @@ def init_db():
         )
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            full_name TEXT,
+            referrer_id INTEGER,
+            notify INTEGER NOT NULL DEFAULT 1,
+            blocked INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ref_bonuses (
+            friend_id INTEGER PRIMARY KEY,
+            referrer_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            promo_code TEXT,
+            created_at TEXT
+        )
+    """)
+
+    conn.execute("""
+        INSERT OR IGNORE INTO settings VALUES
+        ('ref_enabled', '0'), ('ref_amount', '10'), ('ref_type', 'balance')
+    """)
+
+    # старые покупатели не считаются новыми рефералами
+    conn.execute("""
+        INSERT OR IGNORE INTO users (user_id)
+        SELECT user_id FROM wallets
+        UNION SELECT user_id FROM shop_orders
+    """)
+
     add_column(conn, "shop_orders", "payment_method", "TEXT")
     add_column(conn, "shop_orders", "wallet_refunded", "INTEGER DEFAULT 0")
+    add_column(conn, "promo_codes", "owner_id", "INTEGER")
 
     conn.commit()
     conn.close()
@@ -297,12 +357,15 @@ def main_keyboard(user_id):
     builder.button(text="🎟 Промокод", callback_data="promo")
     builder.button(text="💬 Поддержка", callback_data="support")
     builder.button(text="⭐ Отзывы", callback_data="reviews")
+    builder.button(text="👥 Рефералы", callback_data="refs")
+    builder.button(text="🏆 Топ-10", callback_data="top")
+    builder.button(text="🔔 Уведомления", callback_data="notify_toggle")
     builder.button(text="📢 Наш канал", url=CHANNEL_LINK)
 
     if is_admin(user_id):
         builder.button(text="⚙️ Админ-панель", callback_data="admin")
 
-    builder.adjust(2, 2, 2, 1, 1)
+    builder.adjust(2, 2, 2, 2, 1, 1, 1)
     return builder.as_markup()
 
 
@@ -323,8 +386,10 @@ def admin_keyboard():
     builder.button(text="📥 Заявки на пополнение", callback_data="topup_requests")
     builder.button(text="🎟 Промокоды", callback_data="admin_promos")
     builder.button(text="📊 Статистика", callback_data="stats")
+    builder.button(text="🎁 Реф. бонус", callback_data="admin_ref")
+    builder.button(text="📣 Рассылка", callback_data="broadcast")
     builder.button(text="⬅️ Назад", callback_data="home")
-    builder.adjust(2, 1, 2, 1, 2, 1)
+    builder.adjust(2, 1, 2, 1, 2, 1, 2, 1)
     return builder.as_markup()
 
 
@@ -341,6 +406,349 @@ async def show_home(message, user_id):
         "🏠 Главное меню:",
         reply_markup=main_keyboard(user_id)
     )
+
+
+# =====================================================
+# РЕГИСТРАЦИЯ ПОЛЬЗОВАТЕЛЕЙ И РЕФЕРАЛОВ
+# =====================================================
+
+async def track_user(handler, event, data):
+    user = event.from_user
+    if user and not user.is_bot:
+        conn = db()
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user.id,))
+        is_new = cursor.rowcount == 1
+        conn.execute(
+            "UPDATE users SET username = ?, full_name = ?, blocked = 0 "
+            "WHERE user_id = ?",
+            (user.username, user.full_name, user.id))
+
+        # пригласивший записывается только новому пользователю
+        parts = (getattr(event, "text", None) or "").split()
+        if (is_new and len(parts) == 2 and parts[0] == "/start"
+                and parts[1].startswith("ref_")):
+            ref = parts[1][4:]
+            if ref.isdecimal() and len(ref) < 16 and int(ref) != user.id:
+                if conn.execute("SELECT 1 FROM users WHERE user_id = ?",
+                                (int(ref),)).fetchone():
+                    conn.execute(
+                        "UPDATE users SET referrer_id = ? WHERE user_id = ?",
+                        (int(ref), user.id))
+        conn.commit()
+        conn.close()
+    return await handler(event, data)
+
+
+def setting(key):
+    return query("SELECT value FROM settings WHERE key = ?", (key,))[0]["value"]
+
+
+def set_setting(key, value):
+    query("UPDATE settings SET value = ? WHERE key = ?", (str(value), key))
+
+
+@router.callback_query(F.data == "refs")
+async def refs_page(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    uid = callback.from_user.id
+    me = await callback.bot.me()
+
+    row = query("""
+        SELECT u.referrer_id, r.full_name AS ref_name FROM users u
+        LEFT JOIN users r ON r.user_id = u.referrer_id
+        WHERE u.user_id = ?
+    """, (uid,))[0]
+    invited = query(
+        "SELECT COUNT(*) c FROM users WHERE referrer_id = ?", (uid,))[0]["c"]
+    bonuses = query(
+        "SELECT * FROM ref_bonuses WHERE referrer_id = ? ORDER BY rowid DESC",
+        (uid,))
+
+    inviter = "никто"
+    if row["referrer_id"]:
+        inviter = row["ref_name"] or f"ID {row['referrer_id']}"
+
+    text = (
+        "👥 Реферальная программа\n\n"
+        f"Ваша ссылка:\nhttps://t.me/{me.username}?start=ref_{uid}\n\n"
+        f"Вас пригласил: {inviter}\n"
+        f"Приглашено: {invited}\n"
+        f"Получено бонусов: {len(bonuses)} на "
+        f"{stars(sum(b['amount'] for b in bonuses))}"
+    )
+    if setting("ref_enabled") == "1":
+        kind = "на баланс" if setting("ref_type") == "balance" else "промокодом"
+        text += (f"\n\nЗа первый завершённый заказ друга: "
+                 f"{setting('ref_amount')} ⭐ {kind}.")
+
+    codes = [b["promo_code"] for b in bonuses if b["promo_code"]][:5]
+    if codes:
+        text += "\n\nВаши промокоды:\n" + "\n".join(codes)
+
+    await callback.message.edit_text(text, reply_markup=back_keyboard())
+
+
+async def reward(bot, order_id):
+    if setting("ref_enabled") != "1":
+        return
+
+    amount = int(setting("ref_amount"))
+    kind = setting("ref_type")
+    code = None
+
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute(
+            "SELECT user_id FROM shop_orders "
+            "WHERE id = ? AND status = 'completed'", (order_id,)).fetchone()
+        if not order:
+            conn.rollback()
+            return
+
+        friend = order["user_id"]
+        user = conn.execute(
+            "SELECT referrer_id FROM users WHERE user_id = ?",
+            (friend,)).fetchone()
+        done = conn.execute(
+            "SELECT COUNT(*) FROM shop_orders "
+            "WHERE user_id = ? AND status = 'completed'",
+            (friend,)).fetchone()[0]
+        if not user or not user["referrer_id"] or done != 1:
+            conn.rollback()
+            return
+
+        referrer = user["referrer_id"]
+        if kind == "promo":
+            code = "REF" + secrets.token_hex(4).upper()
+
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO ref_bonuses VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (friend, referrer, order_id, amount, kind, code,
+             datetime.now().isoformat()))
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return
+
+        if kind == "promo":
+            conn.execute("""
+                INSERT INTO promo_codes (code, discount, max_uses, owner_id)
+                VALUES (?, ?, 1, ?)
+            """, (code, amount, referrer))
+        else:
+            conn.execute(
+                "INSERT OR IGNORE INTO wallets (user_id, balance) VALUES (?, 0)",
+                (referrer,))
+            conn.execute(
+                "UPDATE wallets SET balance = balance + ? WHERE user_id = ?",
+                (amount, referrer))
+            ledger_add(conn, referrer, amount, "Реферальный бонус",
+                       "Первый заказ друга", order_id=order_id)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logging.exception("Ошибка реферального бонуса")
+        return
+    finally:
+        conn.close()
+
+    gift = (f"промокод {code} на скидку {stars(amount)}"
+            if code else f"{stars(amount)} на баланс")
+    await send_safe(referrer, lambda: bot.send_message(
+        referrer,
+        f"🎁 Ваш друг завершил первый заказ. Вам начислено: {gift}."))
+
+
+# =====================================================
+# АДМИН: РЕФЕРАЛЬНЫЙ БОНУС
+# =====================================================
+
+async def show_bonus_settings(message, edit=True):
+    on = setting("ref_enabled") == "1"
+    is_balance = setting("ref_type") == "balance"
+    text = (
+        "🎁 Реферальный бонус\n\n"
+        f"Статус: {'🟢 включён' if on else '🔴 выключен'}\n"
+        f"Сумма: {setting('ref_amount')} ⭐\n"
+        f"Тип: {'баланс' if is_balance else 'промокод'}"
+    )
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🔴 Выключить" if on else "🟢 Включить",
+            callback_data="ref_toggle")],
+        [InlineKeyboardButton(text="✏️ Изменить сумму", callback_data="ref_amount")],
+        [InlineKeyboardButton(text="🔁 Баланс / промокод", callback_data="ref_type")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin")]
+    ])
+    send = message.edit_text if edit else message.answer
+    await send(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.in_({"admin_ref", "ref_toggle", "ref_type", "ref_amount"}))
+async def bonus_settings(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    await callback.answer()
+
+    if callback.data == "ref_amount":
+        await state.set_state(AdminStates.bonus_amount)
+        await callback.message.answer("Введите сумму бонуса в Stars:")
+        return
+    if callback.data == "ref_toggle":
+        set_setting("ref_enabled", "0" if setting("ref_enabled") == "1" else "1")
+    if callback.data == "ref_type":
+        set_setting("ref_type",
+                    "promo" if setting("ref_type") == "balance" else "balance")
+
+    await show_bonus_settings(callback.message)
+
+
+@router.message(AdminStates.bonus_amount)
+async def bonus_amount(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    text = message.text or ""
+    if not text.isdecimal() or not 1 <= int(text) <= 100000:
+        await message.answer("Введите число от 1 до 100000.")
+        return
+    set_setting("ref_amount", int(text))
+    await state.clear()
+    await show_bonus_settings(message, edit=False)
+
+
+# =====================================================
+# РАССЫЛКА И УВЕДОМЛЕНИЯ
+# =====================================================
+
+async def send_safe(user_id, send):
+    for _ in range(3):
+        try:
+            await send()
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:
+            query("UPDATE users SET blocked = 1 WHERE user_id = ?", (user_id,))
+            return False
+        except Exception:
+            logging.exception("Не удалось отправить сообщение %s", user_id)
+            return False
+    return False
+
+
+async def mass_send(users, make_send, report=None):
+    ok = 0
+    for user_id in users:
+        ok += await send_safe(user_id, lambda: make_send(user_id))
+        await asyncio.sleep(0.05)
+    if report:
+        await report(f"✅ Рассылка завершена: доставлено {ok} из {len(users)}.")
+
+
+def in_background(coro):
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
+
+
+def announce(bot, text):
+    users = [r["user_id"] for r in query(
+        "SELECT user_id FROM users WHERE notify = 1 AND blocked = 0")]
+    in_background(mass_send(users, lambda uid: bot.send_message(uid, text)))
+
+
+@router.callback_query(F.data == "notify_toggle")
+async def notify_toggle(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    query("UPDATE users SET notify = 1 - notify WHERE user_id = ?", (user_id,))
+    on = query("SELECT notify FROM users WHERE user_id = ?", (user_id,))[0]["notify"]
+    await callback.answer(
+        "🔔 Уведомления включены." if on else "🔕 Уведомления выключены.",
+        show_alert=True)
+
+
+@router.callback_query(F.data == "broadcast")
+async def broadcast_start(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdminStates.broadcast)
+    await callback.answer()
+    await callback.message.answer(
+        "📣 Отправьте сообщение для рассылки (текст, фото или видео).",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="broadcast_cancel")]
+        ]))
+
+
+@router.message(AdminStates.broadcast)
+async def broadcast_preview(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    await state.update_data(
+        chat_id=message.chat.id, message_id=message.message_id)
+    await state.set_state(AdminStates.broadcast_confirm)
+    await message.copy_to(message.chat.id)
+    count = query("SELECT COUNT(*) c FROM users WHERE blocked = 0")[0]["c"]
+    await message.answer(
+        f"Выше предпросмотр. Получателей: {count}. Отправить?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Отправить", callback_data="broadcast_go")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="broadcast_cancel")]
+        ]))
+
+
+@router.callback_query(F.data == "broadcast_cancel")
+async def broadcast_cancel(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    await callback.message.edit_text(
+        "Рассылка отменена.", reply_markup=admin_keyboard())
+
+
+@router.callback_query(F.data == "broadcast_go", AdminStates.broadcast_confirm)
+async def broadcast_go(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return
+    data = await state.get_data()
+    await state.clear()
+    users = [r["user_id"] for r in query(
+        "SELECT user_id FROM users WHERE blocked = 0")]
+    bot = callback.bot
+    await callback.message.edit_text("⏳ Рассылка запущена.")
+    in_background(mass_send(
+        users,
+        lambda uid: bot.copy_message(uid, data["chat_id"], data["message_id"]),
+        callback.message.answer))
+
+
+# =====================================================
+# ТОП-10 ПОКУПАТЕЛЕЙ
+# =====================================================
+
+@router.callback_query(F.data == "top")
+async def top_buyers(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    rows = query("""
+        SELECT o.user_id, u.full_name, SUM(o.price) total, COUNT(*) cnt
+        FROM shop_orders o LEFT JOIN users u ON u.user_id = o.user_id
+        WHERE o.status = 'completed'
+        GROUP BY o.user_id
+        ORDER BY cnt DESC, total DESC
+        LIMIT 10
+    """)
+    lines = []
+    for place, row in enumerate(rows, 1):
+        name = row["full_name"]
+        name = name[:2] + "***" if name else "ID ***" + str(row["user_id"])[-3:]
+        lines.append(
+            f"{place}. {name}: {row['cnt']} покупок на {stars(row['total'])}")
+
+    await callback.message.edit_text(
+        "🏆 Топ-10 покупателей\n\n" + ("\n".join(lines) or "Пока пусто."),
+        reply_markup=back_keyboard())
 
 
 # =====================================================
@@ -1347,7 +1755,9 @@ async def promo_apply(message: Message, state: FSMContext):
         WHERE code = ? AND active = 1
     """, (code,)).fetchone()
 
-    if not promo:
+    if not promo or (
+        promo["owner_id"] and promo["owner_id"] != message.from_user.id
+    ):
         conn.close()
         await message.answer("❌ Промокод не найден.")
         return
@@ -2168,13 +2578,19 @@ async def complete_order(callback: CallbackQuery):
 
     order_id = int(callback.data.split("_")[1])
     conn = db()
-    conn.execute("""
+    cursor = conn.execute("""
         UPDATE shop_orders
         SET status = 'completed'
         WHERE id = ? AND status = 'delivered'
     """, (order_id,))
     conn.commit()
     conn.close()
+
+    if cursor.rowcount != 1:
+        await callback.answer("Заказ уже обработан.", show_alert=True)
+        return
+
+    await reward(callback.bot, order_id)
 
     await callback.answer("Заказ завершён.")
     await callback.message.edit_text(
@@ -2269,6 +2685,11 @@ async def country_stock_handler(message: Message, state: FSMContext):
             f'Цена: {stars(data["country_price"])}\n'
             f'В наличии: {stock} шт.',
             reply_markup=admin_keyboard()
+        )
+        announce(
+            message.bot,
+            f'🌍 Новая страна: {data["country_flag"]} {data["country_name"]} — '
+            f'{stars(data["country_price"])}'
         )
         return
 
@@ -2437,16 +2858,26 @@ async def price_edit_finish(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
+    new_price = int(message.text)
+    old = get_country(data["edit_country_id"])
+
     conn = db()
     conn.execute(
         "UPDATE shop_countries SET price = ? WHERE id = ?",
-        (int(message.text), data["edit_country_id"])
+        (new_price, data["edit_country_id"])
     )
     conn.commit()
     conn.close()
 
     await state.clear()
     await message.answer("✅ Цена изменена!", reply_markup=admin_keyboard())
+
+    if old and old["active"] and old["price"] != new_price:
+        announce(
+            message.bot,
+            f'💰 Новая цена: {old["flag"]} {old["name"]} — '
+            f'{stars(old["price"])} → {stars(new_price)}'
+        )
 
 
 # =====================================================
@@ -2460,7 +2891,7 @@ async def admin_promos(callback: CallbackQuery):
 
     conn = db()
     promos = conn.execute(
-        "SELECT * FROM promo_codes ORDER BY id DESC"
+        "SELECT * FROM promo_codes WHERE owner_id IS NULL ORDER BY id DESC"
     ).fetchall()
     conn.close()
 
@@ -2624,6 +3055,8 @@ async def main():
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
+    dp.message.outer_middleware(track_user)
+    dp.callback_query.outer_middleware(track_user)
     dp.include_router(router)
 
     logging.info("Бот запущен.")
