@@ -3,10 +3,14 @@ import logging
 import os
 import secrets
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+    TelegramBadRequest,
+)
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -260,6 +264,7 @@ def init_db():
     add_column(conn, "users", "referrer_id", "INTEGER")
     add_column(conn, "users", "notify", "INTEGER NOT NULL DEFAULT 1")
     add_column(conn, "users", "blocked", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "users", "created_at", "TEXT")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS settings (
@@ -407,7 +412,7 @@ def admin_keyboard():
     builder.button(text="➕ Начислить / списать", callback_data="balance_manual")
     builder.button(text="📥 Заявки на пополнение", callback_data="topup_requests")
     builder.button(text="🎟 Промокоды", callback_data="admin_promos")
-    builder.button(text="📊 Статистика", callback_data="stats")
+    builder.button(text="📊 График", callback_data="stats")
     builder.button(text="🎁 Реф. бонус", callback_data="admin_ref")
     builder.button(text="📣 Рассылка", callback_data="broadcast")
     builder.button(text="⬅️ Назад", callback_data="home")
@@ -441,6 +446,10 @@ async def track_user(handler, event, data):
         cursor = conn.execute(
             "INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user.id,))
         is_new = cursor.rowcount == 1
+        if is_new:
+            conn.execute(
+                "UPDATE users SET created_at = ? WHERE user_id = ?",
+                (datetime.now().isoformat(), user.id))
         conn.execute(
             "UPDATE users SET username = ?, full_name = ?, blocked = 0 "
             "WHERE user_id = ?",
@@ -3015,52 +3024,169 @@ async def promo_delete(callback: CallbackQuery):
 
 
 # =====================================================
-# СТАТИСТИКА
+# ГРАФИК / СТАТИСТИКА МАГАЗИНА
 # =====================================================
+
+PAID = "('paid_waiting_number', 'delivered', 'completed')"
+
+PERIOD_TITLES = {
+    "today": "📅 За сегодня",
+    "week": "🗓 За неделю",
+    "month": "📆 За месяц",
+    "all": "📈 За всё время",
+}
+
+METRIC_TITLES = {
+    "revenue": "💰 Выручка",
+    "sales": "🛒 Количество продаж",
+    "users": "👥 Новые пользователи",
+    "countries": "🌍 Продажи по странам",
+}
+
+
+def period_start(key):
+    now = datetime.now()
+    if key == "today":
+        return now.replace(hour=0, minute=0, second=0,
+                           microsecond=0).isoformat()
+    if key == "week":
+        return (now - timedelta(days=7)).isoformat()
+    if key == "month":
+        return (now - timedelta(days=30)).isoformat()
+    return None
+
+
+def stat_data(key):
+    since = period_start(key)
+    cond = " AND created_at >= ?" if since else ""
+    args = (since,) if since else ()
+    conn = db()
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(price), 0) FROM shop_orders "
+            f"WHERE status IN {PAID}{cond}", args).fetchone()
+        users = conn.execute(
+            f"SELECT COUNT(*) FROM users WHERE 1=1{cond}", args
+        ).fetchone()[0]
+        countries = conn.execute(
+            f"SELECT country_name, COUNT(*) c, SUM(price) s "
+            f"FROM shop_orders WHERE status IN {PAID}{cond} "
+            f"GROUP BY country_name ORDER BY c DESC LIMIT 5", args
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        "sales": row[0],
+        "revenue": row[1],
+        "users": users,
+        "countries": countries,
+    }
+
+
+def country_lines(data):
+    return [
+        f"   • {r['country_name'] or 'Неизвестно'}: "
+        f"{r['c']} шт. на {stars(r['s'])}"
+        for r in data["countries"]
+    ] or ["   —"]
+
+
+def stats_keyboard():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📅 За сегодня", callback_data="st_p_today")
+    builder.button(text="🗓 За неделю", callback_data="st_p_week")
+    builder.button(text="📆 За месяц", callback_data="st_p_month")
+    builder.button(text="📈 За всё время", callback_data="st_p_all")
+    builder.button(text="💰 Выручка", callback_data="st_m_revenue")
+    builder.button(text="🛒 Количество продаж", callback_data="st_m_sales")
+    builder.button(text="👥 Новые пользователи", callback_data="st_m_users")
+    builder.button(text="🌍 Продажи по странам", callback_data="st_m_countries")
+    builder.button(text="📊 Показать всё вместе", callback_data="st_all")
+    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.adjust(2, 2, 2, 2, 1, 1)
+    return builder.as_markup()
+
+
+async def show_stats(callback, body=None):
+    text = "📊 Статистика магазина"
+    text += f"\n\n{body}" if body else "\n\nВыберите, что показать:"
+    try:
+        await callback.message.edit_text(text, reply_markup=stats_keyboard())
+    except TelegramBadRequest:
+        pass  # то же самое сообщение нажали повторно
+    await callback.answer()
+
+
+def period_text(key):
+    d = stat_data(key)
+    return (
+        f"{PERIOD_TITLES[key]}\n"
+        f"💰 Выручка: {stars(d['revenue'])}\n"
+        f"🛒 Продаж: {d['sales']}\n"
+        f"👥 Новых пользователей: {d['users']}\n"
+        f"🌍 По странам:\n" + "\n".join(country_lines(d))
+    )
+
 
 @router.callback_query(F.data == "stats")
 async def stats(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         return
+    await show_stats(callback)
+
+
+@router.callback_query(F.data.regexp(r"^st_p_(today|week|month|all)$"))
+async def stats_period(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    await show_stats(callback, period_text(callback.data.split("_")[2]))
+
+
+@router.callback_query(
+    F.data.regexp(r"^st_m_(revenue|sales|users|countries)$"))
+async def stats_metric(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+
+    metric = callback.data.split("_")[2]
+    lines = [METRIC_TITLES[metric], ""]
+    for key, title in PERIOD_TITLES.items():
+        d = stat_data(key)
+        if metric == "countries":
+            lines.append(f"{title}:")
+            lines += country_lines(d)
+            lines.append("")
+        elif metric == "revenue":
+            lines.append(f"{title}: {stars(d['revenue'])}")
+        else:
+            lines.append(f"{title}: {d[metric]}")
+
+    await show_stats(callback, "\n".join(lines).strip())
+
+
+@router.callback_query(F.data == "st_all")
+async def stats_everything(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
 
     conn = db()
-    total = conn.execute("SELECT COUNT(*) FROM shop_orders").fetchone()[0]
-
-    paid = conn.execute("""
-        SELECT COUNT(*) FROM shop_orders
-        WHERE status IN ('paid_waiting_number', 'delivered', 'completed')
-    """).fetchone()[0]
-
-    revenue = conn.execute("""
-        SELECT COALESCE(SUM(price), 0) FROM shop_orders
-        WHERE status IN ('paid_waiting_number', 'delivered', 'completed')
-    """).fetchone()[0]
-
-    stock = conn.execute("""
-        SELECT COALESCE(SUM(stock), 0) FROM shop_countries
-        WHERE active = 1
-    """).fetchone()[0]
-
-    wallet_total = conn.execute(
-        "SELECT COALESCE(SUM(balance), 0) FROM wallets"
+    stock = conn.execute(
+        "SELECT COALESCE(SUM(stock), 0) FROM shop_countries WHERE active = 1"
     ).fetchone()[0]
-
-    pending_topups = conn.execute("""
-        SELECT COUNT(*) FROM topup_requests WHERE status = 'pending'
-    """).fetchone()[0]
-
+    wallet_total = conn.execute(
+        "SELECT COALESCE(SUM(balance), 0) FROM wallets").fetchone()[0]
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM topup_requests WHERE status = 'pending'"
+    ).fetchone()[0]
     conn.close()
 
-    await callback.message.edit_text(
-        "📊 Статистика магазина\n\n"
-        f"Всего заказов: {total}\n"
-        f"Оплачено заказов: {paid}\n"
-        f"Сумма заказов: {stars(revenue)}\n"
-        f"Товаров в наличии: {stock}\n"
-        f"Балансов пользователей: {stars(wallet_total)}\n"
-        f"Ожидающих пополнений: {pending_topups}",
-        reply_markup=admin_keyboard()
-    )
+    parts = [period_text(key) for key in PERIOD_TITLES]
+    parts.append(
+        f"📦 Товаров в наличии: {stock}\n"
+        f"💳 Балансов пользователей: {stars(wallet_total)}\n"
+        f"📥 Ожидающих пополнений: {pending}")
+
+    await show_stats(callback, "\n\n".join(parts))
 
 
 # =====================================================
