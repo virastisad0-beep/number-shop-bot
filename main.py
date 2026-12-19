@@ -20,6 +20,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    LabeledPrice,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -3252,6 +3253,7 @@ class AdvStates(StatesGroup):
     num_text = State()
     start = State()
     remind_text = State()
+    access_price = State()
 
 
 # =====================================================
@@ -3280,6 +3282,22 @@ def setup_advent():
             PRIMARY KEY (user_id, day)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS advent_access (
+            user_id INTEGER PRIMARY KEY,
+            access_days INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS advent_payments (
+            charge_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            access_days INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            paid_at TEXT NOT NULL
+        )
+    """)
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(advent_claims)")}
     if "phone" not in cols:
         conn.execute("ALTER TABLE advent_claims ADD COLUMN phone TEXT")
@@ -3292,6 +3310,10 @@ def setup_advent():
             ("advent_by_date", "1"),
             ("advent_start", f"{date.today().year}-12-01"),
             ("advent_remind", DEFAULT_REMIND),
+            ("advent_price_2", "15"),
+            ("advent_price_5", "50"),
+            ("advent_price_6", "100"),
+            ("advent_price_24", "150"),
         ],
     )
     conn.commit()
@@ -3465,6 +3487,44 @@ async def users_list(callback: CallbackQuery, state: FSMContext):
 
 
 # =====================================================
+# ДОСТУП К АДВЕНТУ ЗА TELEGRAM STARS
+# =====================================================
+
+ADVENT_TIERS = {
+    2: "advent_price_2",
+    5: "advent_price_5",
+    6: "advent_price_6",
+    24: "advent_price_24",
+}
+
+
+def advent_access_days(uid):
+    if _is_admin(uid):
+        return DAYS
+    rows = q("SELECT access_days FROM advent_access WHERE user_id = ?", (uid,))
+    return int(rows[0]["access_days"]) if rows else 0
+
+
+def advent_tier_price(access_days):
+    key = ADVENT_TIERS[access_days]
+    try:
+        value = int(get_set(key))
+        return max(1, value)
+    except (TypeError, ValueError):
+        return {2: 15, 5: 50, 6: 100, 24: 150}[access_days]
+
+
+def advent_payment_keyboard():
+    return kb([
+        [(f"⭐ 2 окошка — {advent_tier_price(2)} ⭐", "adv_buy_2")],
+        [(f"⭐ 5 окошек — {advent_tier_price(5)} ⭐", "adv_buy_5")],
+        [(f"⭐ 6 окошек — {advent_tier_price(6)} ⭐", "adv_buy_6")],
+        [(f"👑 Все 24 окошка — {advent_tier_price(24)} ⭐", "adv_buy_24")],
+        [("⬅️ К календарю", "adv")],
+    ])
+
+
+# =====================================================
 # ПОЛЬЗОВАТЕЛЬ: АДВЕНТ-КАЛЕНДАРЬ
 # =====================================================
 
@@ -3475,6 +3535,7 @@ async def render_calendar(callback):
         for r in q("SELECT day, status FROM advent_claims WHERE user_id = ?", (uid,))
     }
     gifts = {r["day"] for r in q("SELECT day FROM advent_gifts WHERE active = 1")}
+    access_days = advent_access_days(uid)
 
     b = InlineKeyboardBuilder()
     for d in range(1, DAYS + 1):
@@ -3485,6 +3546,8 @@ async def render_calendar(callback):
             icon = "⏳"
         elif status == "rejected":
             icon = "❌"
+        elif d > access_days:
+            icon = "🔐"
         elif not is_open(d):
             icon = "🔒"
         elif d in gifts:
@@ -3492,6 +3555,8 @@ async def render_calendar(callback):
         else:
             icon = "▫️"
         b.button(text=f"{icon}{d}", callback_data=f"adv_d_{d}")
+    if not _is_admin(uid) and access_days < DAYS:
+        b.button(text="⭐ Купить доступ к окошкам", callback_data="adv_pay")
     if _is_admin(uid):
         b.button(text="⚙️ Админка адвента", callback_data="adv_a_gifts")
     b.button(text="⬅️ Назад", callback_data="home")
@@ -3568,6 +3633,123 @@ async def adv_menu(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+@router.callback_query(F.data == "adv_pay")
+async def adv_pay_menu(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if not enabled() and not _is_admin(uid):
+        await callback.answer("🎄 Адвент-календарь пока закрыт.", show_alert=True)
+        return
+    access = advent_access_days(uid)
+    await show(
+        callback,
+        f"⭐ Покупка доступа к адвент-календарю\n\n"
+        f"Сейчас открыто: {access} из {DAYS} окошек.\n"
+        "Выберите тариф. После оплаты доступ откроется автоматически.",
+        advent_payment_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_buy_(2|5|6|24)$"))
+async def adv_buy_access(callback: CallbackQuery):
+    if not enabled():
+        await callback.answer("Адвент пока выключен.", show_alert=True)
+        return
+    access_days = int(callback.data.rsplit("_", 1)[1])
+    price = advent_tier_price(access_days)
+    payload = f"advent:{callback.from_user.id}:{access_days}:{price}"
+    try:
+        await callback.bot.send_invoice(
+            chat_id=callback.from_user.id,
+            title=f"Доступ к адвенту: {access_days} окошек",
+            description=f"Открытие первых {access_days} окошек адвент-календаря.",
+            payload=payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(
+                label=f"Доступ на {access_days} окошек",
+                amount=price)],
+        )
+        await callback.answer()
+    except Exception:
+        logging.exception("Не удалось создать счёт на доступ к адвенту")
+        await callback.answer("Не удалось выставить счёт. Попробуйте позже.",
+                              show_alert=True)
+
+
+@router.pre_checkout_query()
+async def advent_pre_checkout(pre_checkout_query):
+    try:
+        parts = pre_checkout_query.invoice_payload.split(":")
+        if len(parts) != 4 or parts[0] != "advent":
+            await pre_checkout_query.answer(
+                ok=False, error_message="Некорректный платёж.")
+            return
+        uid, access_days, price = map(int, parts[1:])
+        if (uid != pre_checkout_query.from_user.id
+                or access_days not in ADVENT_TIERS
+                or pre_checkout_query.currency != "XTR"
+                or pre_checkout_query.total_amount != price):
+            await pre_checkout_query.answer(
+                ok=False, error_message="Параметры платежа не совпадают.")
+            return
+        await pre_checkout_query.answer(ok=True)
+    except Exception:
+        logging.exception("Ошибка проверки платежа адвента")
+        await pre_checkout_query.answer(
+            ok=False, error_message="Не удалось проверить платёж.")
+
+
+@router.message(F.successful_payment)
+async def advent_successful_payment(message: Message):
+    payment = message.successful_payment
+    try:
+        parts = payment.invoice_payload.split(":")
+        if len(parts) != 4 or parts[0] != "advent":
+            return
+        uid, access_days, price = map(int, parts[1:])
+        if (uid != message.from_user.id
+                or access_days not in ADVENT_TIERS
+                or payment.currency != "XTR"
+                or payment.total_amount != price):
+            logging.warning("Отклонён платёж с некорректными данными адвента")
+            return
+
+        conn = _db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO advent_payments "
+                "(charge_id, user_id, access_days, amount, paid_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (payment.telegram_payment_charge_id, uid, access_days,
+                 price, datetime.now().isoformat()))
+            if cursor.rowcount == 1:
+                conn.execute(
+                    "INSERT INTO advent_access (user_id, access_days, updated_at) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET "
+                    "access_days = MAX(advent_access.access_days, excluded.access_days), "
+                    "updated_at = excluded.updated_at",
+                    (uid, access_days, datetime.now().isoformat()))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        current = advent_access_days(uid)
+        await message.answer(
+            f"✅ Оплата получена!\n\n"
+            f"Теперь вам доступны первые {current} из {DAYS} окошек адвента.",
+            reply_markup=kb([[("🎄 Открыть календарь", "adv")]]))
+    except Exception:
+        logging.exception("Не удалось обработать успешную оплату адвента")
+        await message.answer(
+            "Оплата прошла, но доступ не удалось обновить автоматически. "
+            "Напишите в поддержку @gempip и приложите чек.")
+
+
 @router.callback_query(F.data.regexp(r"^adv_d_[0-9]+$"))
 async def adv_day(callback: CallbackQuery):
     day = int(callback.data.split("_")[2])
@@ -3577,6 +3759,13 @@ async def adv_day(callback: CallbackQuery):
         return
     if not enabled() and not _is_admin(uid):
         await callback.answer("🎄 Адвент-календарь пока закрыт.", show_alert=True)
+        return
+    if day > advent_access_days(uid):
+        await callback.answer(
+            "🔐 Это окошко закрыто. Купите подходящий доступ за Stars.",
+            show_alert=True)
+        await show(callback, "⭐ Для открытия окошек выберите уровень доступа:",
+                   advent_payment_keyboard())
         return
 
     has = q("SELECT 1 FROM advent_claims WHERE user_id = ? AND day = ?", (uid, day))
@@ -3593,6 +3782,8 @@ def claim_gift(uid, day):
     """Возвращает (код, подарок). Всё внутри одной транзакции."""
     if not (enabled() or _is_admin(uid)):
         return "disabled", None
+    if day > advent_access_days(uid):
+        return "noaccess", None
     if not is_open(day):
         return "closed", None
 
@@ -3678,6 +3869,7 @@ async def adv_get(callback: CallbackQuery):
         "closed": f"🔒 Окошко откроется {open_date(day):%d.%m}.",
         "nogift": "Подарок ещё готовится 🎁",
         "error": "Ошибка. Попробуйте позже.",
+        "noaccess": "🔐 Для этого окошка нужен более высокий доступ.",
     }
     if code in errors:
         await callback.answer(errors[code], show_alert=True)
@@ -4144,8 +4336,60 @@ async def render_settings(callback):
         [("📅 По датам ✅" if dated else "📅 Все сразу ✅", "adv_s_date")],
         [("🗓 Изменить дату старта", "adv_s_start")],
         [("✏️ Изменить текст напоминания", "adv_s_remind")],
+        [("💳 Цены доступа к адвенту", "adv_a_prices")],
         [("⬅️ Назад", "admin_p_4")],
     ]))
+
+
+@router.callback_query(F.data == "adv_a_prices")
+async def adv_admin_prices(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    text = (
+        "💳 Цены доступа к адвенту\n\n"
+        f"2 окошка: {advent_tier_price(2)} ⭐\n"
+        f"5 окошек: {advent_tier_price(5)} ⭐\n"
+        f"6 окошек: {advent_tier_price(6)} ⭐\n"
+        f"Все 24 окошка: {advent_tier_price(24)} ⭐\n\n"
+        "Выберите тариф, цену которого нужно изменить:"
+    )
+    await show(callback, text, kb([
+        [("✏️ 2 окошка", "adv_price_edit_2")],
+        [("✏️ 5 окошек", "adv_price_edit_5")],
+        [("✏️ 6 окошек", "adv_price_edit_6")],
+        [("✏️ Все 24 окошка", "adv_price_edit_24")],
+        [("⬅️ К настройкам адвента", "adv_a_set")],
+    ]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_price_edit_(2|5|6|24)$"))
+async def adv_admin_price_edit(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    days = int(callback.data.rsplit("_", 1)[1])
+    await state.update_data(advent_price_days=days)
+    await state.set_state(AdvStates.access_price)
+    await callback.message.answer(
+        f"Введите новую цену в Stars для доступа к {days} окошкам:")
+    await callback.answer()
+
+
+@router.message(AdvStates.access_price)
+async def adv_admin_price_save(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    if not message.text or not message.text.isdigit() or not 1 <= int(message.text) <= 100000:
+        await message.answer("Введите целое число от 1 до 100000.")
+        return
+    data = await state.get_data()
+    days = int(data["advent_price_days"])
+    put_set(ADVENT_TIERS[days], int(message.text))
+    await state.clear()
+    await message.answer(
+        f"✅ Цена доступа к {days} окошкам изменена: {int(message.text)} ⭐",
+        reply_markup=kb([[("💳 К ценам адвента", "adv_a_prices")],
+                         [("⚙️ К настройкам адвента", "adv_a_set")]]))
 
 
 @router.callback_query(F.data == "adv_a_set")
