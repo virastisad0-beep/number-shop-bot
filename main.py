@@ -20,7 +20,6 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    LabeledPrice,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -3487,7 +3486,7 @@ async def users_list(callback: CallbackQuery, state: FSMContext):
 
 
 # =====================================================
-# ДОСТУП К АДВЕНТУ ЗА TELEGRAM STARS
+# ДОСТУП К АДВЕНТУ ЗА ВНУТРЕННИЙ БАЛАНС
 # =====================================================
 
 ADVENT_TIERS = {
@@ -3644,110 +3643,113 @@ async def adv_pay_menu(callback: CallbackQuery):
         callback,
         f"⭐ Покупка доступа к адвент-календарю\n\n"
         f"Сейчас открыто: {access} из {DAYS} окошек.\n"
-        "Выберите тариф. После оплаты доступ откроется автоматически.",
+        "Выберите тариф. Стоимость спишется с внутреннего баланса бота.",
         advent_payment_keyboard())
     await callback.answer()
 
 
 @router.callback_query(F.data.regexp(r"^adv_buy_(2|5|6|24)$"))
 async def adv_buy_access(callback: CallbackQuery):
+    """Покупка доступа к адвенту за внутренний баланс бота."""
+    uid = callback.from_user.id
     if not enabled():
         await callback.answer("Адвент пока выключен.", show_alert=True)
         return
+
     access_days = int(callback.data.rsplit("_", 1)[1])
     price = advent_tier_price(access_days)
-    payload = f"advent:{callback.from_user.id}:{access_days}:{price}"
+    conn = db()
     try:
-        await callback.bot.send_invoice(
-            chat_id=callback.from_user.id,
-            title=f"Доступ к адвенту: {access_days} окошек",
-            description=f"Открытие первых {access_days} окошек адвент-календаря.",
-            payload=payload,
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(
-                label=f"Доступ на {access_days} окошек",
-                amount=price)],
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT OR IGNORE INTO wallets (user_id, balance) VALUES (?, 0)",
+            (uid,)
         )
-        await callback.answer()
-    except Exception:
-        logging.exception("Не удалось создать счёт на доступ к адвенту")
-        await callback.answer("Не удалось выставить счёт. Попробуйте позже.",
-                              show_alert=True)
+        wallet = conn.execute(
+            "SELECT balance FROM wallets WHERE user_id = ?", (uid,)
+        ).fetchone()
+        current_access_row = conn.execute(
+            "SELECT access_days FROM advent_access WHERE user_id = ?", (uid,)
+        ).fetchone()
+        current_access = int(current_access_row["access_days"]) if current_access_row else 0
 
-
-@router.pre_checkout_query()
-async def advent_pre_checkout(pre_checkout_query):
-    try:
-        parts = pre_checkout_query.invoice_payload.split(":")
-        if len(parts) != 4 or parts[0] != "advent":
-            await pre_checkout_query.answer(
-                ok=False, error_message="Некорректный платёж.")
-            return
-        uid, access_days, price = map(int, parts[1:])
-        if (uid != pre_checkout_query.from_user.id
-                or access_days not in ADVENT_TIERS
-                or pre_checkout_query.currency != "XTR"
-                or pre_checkout_query.total_amount != price):
-            await pre_checkout_query.answer(
-                ok=False, error_message="Параметры платежа не совпадают.")
-            return
-        await pre_checkout_query.answer(ok=True)
-    except Exception:
-        logging.exception("Ошибка проверки платежа адвента")
-        await pre_checkout_query.answer(
-            ok=False, error_message="Не удалось проверить платёж.")
-
-
-@router.message(F.successful_payment)
-async def advent_successful_payment(message: Message):
-    payment = message.successful_payment
-    try:
-        parts = payment.invoice_payload.split(":")
-        if len(parts) != 4 or parts[0] != "advent":
-            return
-        uid, access_days, price = map(int, parts[1:])
-        if (uid != message.from_user.id
-                or access_days not in ADVENT_TIERS
-                or payment.currency != "XTR"
-                or payment.total_amount != price):
-            logging.warning("Отклонён платёж с некорректными данными адвента")
-            return
-
-        conn = _db()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
-                "INSERT OR IGNORE INTO advent_payments "
-                "(charge_id, user_id, access_days, amount, paid_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (payment.telegram_payment_charge_id, uid, access_days,
-                 price, datetime.now().isoformat()))
-            if cursor.rowcount == 1:
-                conn.execute(
-                    "INSERT INTO advent_access (user_id, access_days, updated_at) "
-                    "VALUES (?, ?, ?) "
-                    "ON CONFLICT(user_id) DO UPDATE SET "
-                    "access_days = MAX(advent_access.access_days, excluded.access_days), "
-                    "updated_at = excluded.updated_at",
-                    (uid, access_days, datetime.now().isoformat()))
-            conn.commit()
-        except Exception:
+        if current_access >= access_days:
             conn.rollback()
-            raise
-        finally:
-            conn.close()
+            await callback.answer(
+                f"У вас уже открыт доступ к {current_access} окошкам.",
+                show_alert=True
+            )
+            return
 
-        current = advent_access_days(uid)
-        await message.answer(
-            f"✅ Оплата получена!\n\n"
-            f"Теперь вам доступны первые {current} из {DAYS} окошек адвента.",
-            reply_markup=kb([[("🎄 Открыть календарь", "adv")]]))
+        balance = int(wallet["balance"])
+        if balance < price:
+            conn.rollback()
+            await show(
+                callback,
+                "❌ Недостаточно средств на внутреннем балансе.\n\n"
+                f"Стоимость тарифа: {stars(price)}\n"
+                f"Ваш баланс: {stars(balance)}\n"
+                f"Не хватает: {stars(price - balance)}\n\n"
+                "Сначала пополните баланс бота, затем вернитесь к покупке адвента.",
+                kb([
+                    [("➕ Пополнить баланс", "wallet")],
+                    [("⬅️ К тарифам адвента", "adv_pay")],
+                ])
+            )
+            return
+
+        updated = conn.execute(
+            "UPDATE wallets SET balance = balance - ? "
+            "WHERE user_id = ? AND balance >= ?",
+            (price, uid, price)
+        )
+        if updated.rowcount != 1:
+            conn.rollback()
+            await callback.answer(
+                "Не удалось списать средства. Обновите баланс и попробуйте снова.",
+                show_alert=True
+            )
+            return
+
+        ledger_add(
+            conn,
+            uid,
+            -price,
+            "Списание",
+            f"Покупка доступа к адвенту: {access_days} окошек",
+        )
+        conn.execute(
+            "INSERT INTO advent_access (user_id, access_days, updated_at) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "access_days = MAX(advent_access.access_days, excluded.access_days), "
+            "updated_at = excluded.updated_at",
+            (uid, access_days, datetime.now().isoformat())
+        )
+        new_balance = balance - price
+        conn.commit()
     except Exception:
-        logging.exception("Не удалось обработать успешную оплату адвента")
-        await message.answer(
-            "Оплата прошла, но доступ не удалось обновить автоматически. "
-            "Напишите в поддержку @gempip и приложите чек.")
+        conn.rollback()
+        logging.exception("Не удалось купить доступ к адвенту с внутреннего баланса")
+        await callback.answer(
+            "Произошла ошибка. Средства не должны быть списаны; попробуйте позже.",
+            show_alert=True
+        )
+        return
+    finally:
+        conn.close()
+
+    current = advent_access_days(uid)
+    await show(
+        callback,
+        "✅ Доступ к адвенту успешно оплачен с внутреннего баланса!\n\n"
+        f"Открыто окошек: {current} из {DAYS}\n"
+        f"Списано: {stars(price)}\n"
+        f"Остаток баланса: {stars(new_balance)}",
+        kb([[("🎄 Открыть календарь", "adv")],
+            [("💰 Мой баланс", "wallet")]])
+    )
+    await callback.answer("Доступ открыт!")
 
 
 @router.callback_query(F.data.regexp(r"^adv_d_[0-9]+$"))
