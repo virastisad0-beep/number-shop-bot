@@ -1,9 +1,10 @@
 import asyncio
 import logging
+import math
 import os
 import secrets
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import (
@@ -386,13 +387,14 @@ def main_keyboard(user_id):
     builder.button(text="⭐ Отзывы", callback_data="reviews")
     builder.button(text="👥 Рефералы", callback_data="refs")
     builder.button(text="🏆 Топ-10", callback_data="top")
+    builder.button(text="🎄 Адвент-календарь", callback_data="adv")
     builder.button(text="🔔 Уведомления", callback_data="notify_toggle")
     builder.button(text="📢 Наш канал", url=CHANNEL_LINK)
 
     if is_admin(user_id):
         builder.button(text="⚙️ Админ-панель", callback_data="admin")
 
-    builder.adjust(2, 2, 2, 2, 1, 1, 1)
+    builder.adjust(2, 2, 2, 2, 1, 1, 1, 1)
     return builder.as_markup()
 
 
@@ -402,22 +404,55 @@ def back_keyboard():
     ])
 
 
-def admin_keyboard():
-    builder = InlineKeyboardBuilder()
-    builder.button(text="📦 Заказы", callback_data="admin_orders")
-    builder.button(text="🌍 Страны", callback_data="admin_countries")
-    builder.button(text="➕ Добавить страну", callback_data="country_add")
-    builder.button(text="💰 Изменить цену", callback_data="price_edit")
-    builder.button(text="💳 Балансы пользователей", callback_data="admin_wallets")
-    builder.button(text="➕ Начислить / списать", callback_data="balance_manual")
-    builder.button(text="📥 Заявки на пополнение", callback_data="topup_requests")
-    builder.button(text="🎟 Промокоды", callback_data="admin_promos")
-    builder.button(text="📊 График", callback_data="stats")
-    builder.button(text="🎁 Реф. бонус", callback_data="admin_ref")
-    builder.button(text="📣 Рассылка", callback_data="broadcast")
-    builder.button(text="⬅️ Назад", callback_data="home")
-    builder.adjust(2, 1, 2, 1, 2, 1, 2, 1)
-    return builder.as_markup()
+ADMIN_PAGES = {
+    1: ("📦 Магазин", [
+        ("📦 Заказы", "admin_orders"),
+        ("🌍 Страны", "admin_countries"),
+        ("➕ Добавить страну", "country_add"),
+        ("💰 Изменить цену", "price_edit"),
+    ]),
+    2: ("💳 Финансы", [
+        ("💳 Балансы пользователей", "admin_wallets"),
+        ("➕ Начислить / списать", "balance_manual"),
+        ("📥 Заявки на пополнение", "topup_requests"),
+        ("🎟 Промокоды", "admin_promos"),
+    ]),
+    3: ("👥 Пользователи и маркетинг", [
+        ("👥 Пользователи", "users_p_1"),
+        ("📊 График", "stats"),
+        ("🎁 Реф. бонус", "admin_ref"),
+        ("📣 Рассылка", "broadcast"),
+    ]),
+    4: ("🎄 Адвент-календарь", [
+        ("🎁 Подарки", "adv_a_gifts"),
+        ("📥 Заявки", "adv_a_claims"),
+        ("👥 Участники", "adv_a_users_1"),
+        ("⚙️ Настройки", "adv_a_set"),
+        ("🔔 Напоминания", "adv_a_remind"),
+    ]),
+}
+
+
+def admin_keyboard(page=1):
+    page = min(max(page, 1), len(ADMIN_PAGES))
+    buttons = [
+        InlineKeyboardButton(text=text, callback_data=data)
+        for text, data in ADMIN_PAGES[page][1]
+    ]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([
+        InlineKeyboardButton(
+            text="◀",
+            callback_data=f"admin_p_{page - 1}" if page > 1 else "noop"),
+        InlineKeyboardButton(
+            text=f"{page}/{len(ADMIN_PAGES)}", callback_data="noop"),
+        InlineKeyboardButton(
+            text="▶",
+            callback_data=(f"admin_p_{page + 1}"
+                           if page < len(ADMIN_PAGES) else "noop")),
+    ])
+    rows.append([InlineKeyboardButton(text="🏠 В меню", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def check_subscription(bot, user_id):
@@ -610,7 +645,7 @@ async def show_bonus_settings(message, edit=True):
             callback_data="ref_toggle")],
         [InlineKeyboardButton(text="✏️ Изменить сумму", callback_data="ref_amount")],
         [InlineKeyboardButton(text="🔁 Баланс / промокод", callback_data="ref_type")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin")]
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_p_3")]
     ])
     send = message.edit_text if edit else message.answer
     await send(text, reply_markup=markup)
@@ -736,7 +771,7 @@ async def broadcast_cancel(callback: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await callback.message.edit_text(
-        "Рассылка отменена.", reply_markup=admin_keyboard())
+        "Рассылка отменена.", reply_markup=admin_keyboard(3))
 
 
 @router.callback_query(F.data == "broadcast_go", AdminStates.broadcast_confirm)
@@ -1285,7 +1320,7 @@ async def topup_requests(callback: CallbackQuery):
     if not rows:
         await callback.message.edit_text(
             "📥 Нет ожидающих заявок.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(2)
         )
         return
 
@@ -1295,7 +1330,7 @@ async def topup_requests(callback: CallbackQuery):
             text=f'Заявка #{row["id"]} | {row["requested_amount"]} ⭐ | ID {row["user_id"]}',
             callback_data=f'topup_view_{row["id"]}'
         )
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_2")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -1394,14 +1429,14 @@ async def topup_edit_finish(message: Message, state: FSMContext):
     if cursor.rowcount == 0:
         await message.answer(
             "Заявка не найдена или уже обработана.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(2)
         )
         return
 
     await message.answer(
         f"✅ Сумма зачисления для заявки #{request_id} изменена на "
         f"{stars(new_amount)}.",
-        reply_markup=admin_keyboard()
+        reply_markup=admin_keyboard(2)
     )
 
 
@@ -1998,17 +2033,23 @@ async def support_reply_send(message: Message, state: FSMContext):
 
 
 # =====================================================
-# АДМИН-ПАНЕЛЬ
+# АДМИН-ПАНЕЛЬ (4 страницы)
 # =====================================================
 
-@router.callback_query(F.data == "admin")
-async def admin_panel(callback: CallbackQuery):
+@router.callback_query(F.data.regexp(r"^admin(_p_[1-4])?$"))
+async def admin_panel(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         return
-    await callback.message.edit_text(
-        "⚙️ Админ-панель:",
-        reply_markup=admin_keyboard()
-    )
+    await state.clear()
+    page = int(callback.data.split("_")[2]) if "_p_" in callback.data else 1
+    try:
+        await callback.message.edit_text(
+            f"⚙️ Админ-панель — {ADMIN_PAGES[page][0]}",
+            reply_markup=admin_keyboard(page)
+        )
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
 
 
 # =====================================================
@@ -2036,7 +2077,7 @@ async def admin_wallets(callback: CallbackQuery):
         )
 
     builder.button(text="🔎 Найти пользователя по ID", callback_data="user_search")
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_2")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -2267,7 +2308,7 @@ async def balance_manual_reason(message: Message, state: FSMContext):
     await message.answer(
         f"✅ Баланс пользователя {user_id} изменён.\n"
         f"Текущий баланс: {stars(balance)}",
-        reply_markup=admin_keyboard()
+        reply_markup=admin_keyboard(2)
     )
 
 
@@ -2291,7 +2332,7 @@ async def admin_orders(callback: CallbackQuery):
     if not orders:
         await callback.message.edit_text(
             "Заказов пока нет.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(1)
         )
         return
 
@@ -2301,7 +2342,7 @@ async def admin_orders(callback: CallbackQuery):
             text=f'#{order["id"]} | {order["country_name"]} | {order["status"]}',
             callback_data=f'order_view_{order["id"]}'
         )
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_1")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -2715,7 +2756,7 @@ async def country_stock_handler(message: Message, state: FSMContext):
             f'{data["country_flag"]} {data["country_name"]}\n'
             f'Цена: {stars(data["country_price"])}\n'
             f'В наличии: {stock} шт.',
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(1)
         )
         announce(
             message.bot,
@@ -2737,12 +2778,12 @@ async def country_stock_handler(message: Message, state: FSMContext):
         await state.clear()
         await message.answer(
             f"✅ Остаток изменён: {stock} шт.",
-            reply_markup=admin_keyboard()
+            reply_markup=admin_keyboard(1)
         )
         return
 
     await state.clear()
-    await message.answer("Не удалось определить страну.", reply_markup=admin_keyboard())
+    await message.answer("Не удалось определить страну.", reply_markup=admin_keyboard(1))
 
 
 # =====================================================
@@ -2767,7 +2808,7 @@ async def admin_countries(callback: CallbackQuery):
             text=f'{status} {country["flag"]} {country["name"]} | {country["stock"]} шт.',
             callback_data=f'country_manage_{country["id"]}'
         )
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_1")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -2860,7 +2901,7 @@ async def price_edit_start(callback: CallbackQuery):
             text=f'{country["flag"]} {country["name"]}',
             callback_data=f'edit_price_{country["id"]}'
         )
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_1")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -2901,7 +2942,7 @@ async def price_edit_finish(message: Message, state: FSMContext):
     conn.close()
 
     await state.clear()
-    await message.answer("✅ Цена изменена!", reply_markup=admin_keyboard())
+    await message.answer("✅ Цена изменена!", reply_markup=admin_keyboard(1))
 
     if old and old["active"] and old["price"] != new_price:
         announce(
@@ -2934,7 +2975,7 @@ async def admin_promos(callback: CallbackQuery):
             callback_data=f'promo_delete_{promo["id"]}'
         )
     builder.button(text="➕ Создать промокод", callback_data="promo_create")
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_2")
     builder.adjust(1)
 
     await callback.message.edit_text(
@@ -3007,7 +3048,7 @@ async def promo_create_limit(message: Message, state: FSMContext):
 
     conn.close()
     await state.clear()
-    await message.answer("✅ Промокод создан!", reply_markup=admin_keyboard())
+    await message.answer("✅ Промокод создан!", reply_markup=admin_keyboard(2))
 
 
 @router.callback_query(F.data.regexp(r"^promo_delete_[0-9]+$"))
@@ -3102,7 +3143,7 @@ def stats_keyboard():
     builder.button(text="👥 Новые пользователи", callback_data="st_m_users")
     builder.button(text="🌍 Продажи по странам", callback_data="st_m_countries")
     builder.button(text="📊 Показать всё вместе", callback_data="st_all")
-    builder.button(text="⬅️ Назад", callback_data="admin")
+    builder.button(text="⬅️ Назад", callback_data="admin_p_3")
     builder.adjust(2, 2, 2, 2, 1, 1)
     return builder.as_markup()
 
@@ -3190,6 +3231,1110 @@ async def stats_everything(callback: CallbackQuery):
 
 
 # =====================================================
+# АДВЕНТ-КАЛЕНДАРЬ, СПИСОК ПОЛЬЗОВАТЕЛЕЙ, НАПОМИНАНИЯ
+# =====================================================
+
+PAGE = 10          # пользователей на странице
+DAYS = 24          # окошек в календаре
+DEFAULT_REMIND = "🎄 Не забудьте открыть сегодняшнее окошко адвент-календаря — там подарок!"
+
+_db = db
+_is_admin = is_admin
+_ledger_add = ledger_add
+_admin_ids = set(ADMIN_IDS)
+_tasks = set()
+
+
+class AdvStates(StatesGroup):
+    title = State()
+    value = State()
+    num_phone = State()
+    num_text = State()
+    start = State()
+    remind_text = State()
+
+
+# =====================================================
+# ПОДКЛЮЧЕНИЕ И БАЗА
+# =====================================================
+
+def setup_advent():
+    """Создаёт таблицы адвента. Вызывается один раз после init_db()."""
+    conn = _db()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS advent_gifts (
+            day INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            value TEXT,
+            active INTEGER NOT NULL DEFAULT 1
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS advent_claims (
+            user_id INTEGER NOT NULL,
+            day INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT,
+            processed_at TEXT,
+            PRIMARY KEY (user_id, day)
+        )
+    """)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(advent_claims)")}
+    if "phone" not in cols:
+        conn.execute("ALTER TABLE advent_claims ADD COLUMN phone TEXT")
+    if "note" not in cols:
+        conn.execute("ALTER TABLE advent_claims ADD COLUMN note TEXT")
+    conn.executemany(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+        [
+            ("advent_enabled", "0"),
+            ("advent_by_date", "1"),
+            ("advent_start", f"{date.today().year}-12-01"),
+            ("advent_remind", DEFAULT_REMIND),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def q(sql, params=()):
+    conn = _db()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def get_set(key):
+    rows = q("SELECT value FROM settings WHERE key = ?", (key,))
+    return rows[0]["value"] if rows else ""
+
+
+def put_set(key, value):
+    q(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+
+
+# =====================================================
+# ОБЩИЕ ПОМОЩНИКИ
+# =====================================================
+
+def kb(rows):
+    """rows = [[(текст, callback), ...], ...]"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=c) for t, c in row]
+        for row in rows
+    ])
+
+
+async def show(callback, text, markup=None):
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            raise
+
+
+def fmt_dt(value):
+    try:
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y %H:%M")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def paginate(total, page):
+    pages = max(1, math.ceil(total / PAGE))
+    return min(max(page, 1), pages), pages
+
+
+def pager(prefix, page, pages, back_cb, extra=None):
+    prev_cb = f"{prefix}{page - 1}" if page > 1 else "noop"
+    next_cb = f"{prefix}{page + 1}" if page < pages else "noop"
+    rows = [[("◀", prev_cb), (f"{page}/{pages}", "noop"), ("▶", next_cb)]]
+    rows += extra or []
+    rows.append([("⬅️ Назад", back_cb)])
+    return kb(rows)
+
+
+def person(row):
+    name = row["full_name"] or "Без имени"
+    uname = f" @{row['username']}" if row["username"] else ""
+    return f"{name}{uname}"
+
+
+async def _send_safe(bot, user_id, text, markup=None):
+    for _ in range(3):
+        try:
+            await bot.send_message(user_id, text, reply_markup=markup)
+            return True
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramForbiddenError:
+            q("UPDATE users SET blocked = 1 WHERE user_id = ?", (user_id,))
+            return False
+        except Exception:
+            logging.exception("Не удалось отправить сообщение %s", user_id)
+            return False
+    return False
+
+
+@router.callback_query(F.data == "noop")
+async def noop(callback: CallbackQuery):
+    await callback.answer()
+
+
+# =====================================================
+# НАСТРОЙКИ АДВЕНТА (чтение)
+# =====================================================
+
+def enabled():
+    return get_set("advent_enabled") == "1"
+
+
+def by_date():
+    return get_set("advent_by_date") == "1"
+
+
+def start_date():
+    try:
+        return date.fromisoformat(get_set("advent_start"))
+    except ValueError:
+        return date(date.today().year, 12, 1)
+
+
+def open_date(day):
+    return start_date() + timedelta(days=day - 1)
+
+
+def is_open(day):
+    if by_date():
+        return date.today() >= open_date(day)
+    return True
+
+
+def current_day():
+    n = (date.today() - start_date()).days + 1
+    return n if 1 <= n <= DAYS else None
+
+
+# =====================================================
+# АДМИН: СПИСОК ПОЛЬЗОВАТЕЛЕЙ
+# =====================================================
+
+@router.callback_query(F.data.regexp(r"^users_p_[0-9]+$"))
+async def users_list(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+
+    total = q("SELECT COUNT(*) c FROM users")[0]["c"]
+    page, pages = paginate(total, int(callback.data.split("_")[2]))
+    offset = (page - 1) * PAGE
+
+    rows = q("""
+        SELECT user_id, username, full_name, created_at, blocked
+        FROM users
+        ORDER BY created_at IS NULL, created_at DESC, user_id DESC
+        LIMIT ? OFFSET ?
+    """, (PAGE, offset))
+
+    lines = []
+    for i, r in enumerate(rows, offset + 1):
+        mark = " 🚫" if r["blocked"] else ""
+        lines.append(
+            f"{i}. {person(r)}{mark}\n"
+            f"    ID {r['user_id']} · 📅 {fmt_dt(r['created_at'])}"
+        )
+
+    text = (
+        f"👥 Пользователи — всего {total}\n"
+        f"Страница {page}/{pages}\n\n"
+        + ("\n\n".join(lines) or "Пока никого нет.")
+        + "\n\n🚫 — заблокировал бота"
+    )
+    await show(callback, text, pager(
+        "users_p_", page, pages, "admin_p_3",
+        extra=[[("🔎 Найти по ID", "user_search")]]))
+    await callback.answer()
+
+
+# =====================================================
+# ПОЛЬЗОВАТЕЛЬ: АДВЕНТ-КАЛЕНДАРЬ
+# =====================================================
+
+async def render_calendar(callback):
+    uid = callback.from_user.id
+    claims = {
+        r["day"]: r["status"]
+        for r in q("SELECT day, status FROM advent_claims WHERE user_id = ?", (uid,))
+    }
+    gifts = {r["day"] for r in q("SELECT day FROM advent_gifts WHERE active = 1")}
+
+    b = InlineKeyboardBuilder()
+    for d in range(1, DAYS + 1):
+        status = claims.get(d)
+        if status == "received":
+            icon = "✅"
+        elif status == "pending":
+            icon = "⏳"
+        elif status == "rejected":
+            icon = "❌"
+        elif not is_open(d):
+            icon = "🔒"
+        elif d in gifts:
+            icon = "🎁"
+        else:
+            icon = "▫️"
+        b.button(text=f"{icon}{d}", callback_data=f"adv_d_{d}")
+    if _is_admin(uid):
+        b.button(text="⚙️ Админка адвента", callback_data="adv_a_gifts")
+    b.button(text="⬅️ Назад", callback_data="home")
+    b.adjust(6, 6, 6, 6, 1, 1)
+
+    got = sum(1 for s in claims.values() if s == "received")
+    text = f"🎄 Адвент-календарь\n\nПолучено подарков: {got} из {DAYS}\n"
+    if by_date():
+        n = (date.today() - start_date()).days + 1
+        if n < 1:
+            text += f"Старт: {start_date():%d.%m.%Y}\n"
+        else:
+            text += f"Открыто окошек: {min(n, DAYS)}\n"
+    text += (
+        "\n🎁 можно открыть · ✅ получено · ⏳ на проверке\n"
+        "🔒 пока закрыто · ❌ отклонено\n\n"
+        "Нажмите на окошко:"
+    )
+    await show(callback, text, b.as_markup())
+
+
+async def render_day(callback, day):
+    uid = callback.from_user.id
+    claim = q("SELECT status, phone, note FROM advent_claims WHERE user_id = ? AND day = ?", (uid, day))
+    status = claim[0]["status"] if claim else None
+    gift_rows = q("SELECT * FROM advent_gifts WHERE day = ?", (day,))
+    gift = gift_rows[0] if gift_rows else None
+    back = [("⬅️ К календарю", "adv")]
+
+    if gift is None or (not gift["active"] and status is None):
+        await show(callback, f"🎄 Окошко {day}\n\nПодарок ещё готовится 🎁", kb([back]))
+        return
+
+    text = f"🎄 Окошко {day}\n\n🎁 {gift['title']}"
+    rows = []
+    has_note = gift["value"] and gift["value"] != "-"
+
+    if status == "received":
+        text += "\n\n✅ Получено"
+        if gift["kind"] == "balance":
+            text += f"\nЗачислено на баланс: {stars(gift['value'])}"
+        elif gift["kind"] == "number":
+            if claim[0]["phone"]:
+                text += f"\n\n📱 Ваш номер: {claim[0]['phone']}"
+            if claim[0]["note"]:
+                text += f"\n\n{claim[0]['note']}"
+        elif has_note:
+            text += f"\n\n{gift['value']}"
+    elif status == "pending":
+        text += ("\n\n⏳ Заявка отправлена администратору.\n"
+                 "Мы напишем, когда подарок будет выдан.")
+        if gift["kind"] == "number":
+            text = text.replace("подарок будет выдан", "номер будет готов")
+    elif status == "rejected":
+        text += "\n\n❌ Заявка отклонена. Если это ошибка — напишите в поддержку."
+    else:
+        if gift["kind"] == "manual":
+            text += "\n\nПодарок выдаёт администратор после вашей заявки."
+        elif gift["kind"] == "number":
+            text += "\n\n📱 Номер вам отправит администратор после заявки."
+        rows.append([("🎁 Забрать подарок", f"adv_get_{day}")])
+
+    rows.append(back)
+    await show(callback, text, kb(rows))
+
+
+@router.callback_query(F.data == "adv")
+async def adv_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not enabled() and not _is_admin(callback.from_user.id):
+        await callback.answer("🎄 Адвент-календарь скоро появится!", show_alert=True)
+        return
+    await render_calendar(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_d_[0-9]+$"))
+async def adv_day(callback: CallbackQuery):
+    day = int(callback.data.split("_")[2])
+    uid = callback.from_user.id
+    if not 1 <= day <= DAYS:
+        await callback.answer()
+        return
+    if not enabled() and not _is_admin(uid):
+        await callback.answer("🎄 Адвент-календарь пока закрыт.", show_alert=True)
+        return
+
+    has = q("SELECT 1 FROM advent_claims WHERE user_id = ? AND day = ?", (uid, day))
+    if not has and not is_open(day):
+        await callback.answer(
+            f"🔒 Окошко {day} откроется {open_date(day):%d.%m}.", show_alert=True)
+        return
+
+    await render_day(callback, day)
+    await callback.answer()
+
+
+def claim_gift(uid, day):
+    """Возвращает (код, подарок). Всё внутри одной транзакции."""
+    if not (enabled() or _is_admin(uid)):
+        return "disabled", None
+    if not is_open(day):
+        return "closed", None
+
+    conn = _db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        gift = conn.execute(
+            "SELECT * FROM advent_gifts WHERE day = ? AND active = 1", (day,)
+        ).fetchone()
+        if not gift:
+            conn.rollback()
+            return "nogift", None
+
+        if conn.execute(
+            "SELECT 1 FROM advent_claims WHERE user_id = ? AND day = ?",
+            (uid, day),
+        ).fetchone():
+            conn.rollback()
+            return "already", gift
+
+        now = datetime.now().isoformat()
+        if gift["kind"] in ("manual", "number"):
+            status = "pending"
+        else:
+            status = "received"
+            if gift["kind"] == "balance":
+                amount = int(gift["value"])
+                conn.execute(
+                    "INSERT OR IGNORE INTO wallets (user_id, balance) VALUES (?, 0)",
+                    (uid,))
+                conn.execute(
+                    "UPDATE wallets SET balance = balance + ? WHERE user_id = ?",
+                    (amount, uid))
+                _ledger_add(conn, uid, amount, "Адвент", f"Окошко {day}")
+
+        conn.execute(
+            "INSERT INTO advent_claims (user_id, day, status, created_at, processed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (uid, day, status, now, now if status == "received" else None))
+        conn.commit()
+        return status, gift
+    except Exception:
+        conn.rollback()
+        logging.exception("Ошибка выдачи подарка адвента")
+        return "error", None
+    finally:
+        conn.close()
+
+
+async def notify_admins_claim(bot, user, day, gift):
+    uname = f"@{user.username}" if user.username else "нет username"
+    header = ("📱 ВЫДАЙТЕ НОМЕР С АДВЕНТ-КАЛЕНДАРЯ"
+              if gift["kind"] == "number" else "🎄 ЗАЯВКА НА ПОДАРОК АДВЕНТА")
+    text = (
+        f"{header}\n\n"
+        f"Окошко: {day}\n"
+        f"Подарок: {gift['title']}\n"
+        f"Пользователь: {user.full_name} ({uname})\n"
+        f"ID: {user.id}"
+    )
+    give = (("📱 Выдать номер", f"adv_n_{user.id}_{day}")
+            if gift["kind"] == "number"
+            else ("✅ Выдать", f"adv_ok_{user.id}_{day}"))
+    markup = kb([[give, ("❌ Отклонить", f"adv_no_{user.id}_{day}")]])
+    for admin_id in _admin_ids:
+        try:
+            await bot.send_message(admin_id, text, reply_markup=markup)
+        except Exception:
+            logging.exception("Не удалось отправить заявку адвента админу")
+
+
+@router.callback_query(F.data.regexp(r"^adv_get_[0-9]+$"))
+async def adv_get(callback: CallbackQuery):
+    day = int(callback.data.split("_")[2])
+    if not 1 <= day <= DAYS:
+        await callback.answer()
+        return
+
+    code, gift = claim_gift(callback.from_user.id, day)
+
+    errors = {
+        "disabled": "🎄 Адвент-календарь пока закрыт.",
+        "closed": f"🔒 Окошко откроется {open_date(day):%d.%m}.",
+        "nogift": "Подарок ещё готовится 🎁",
+        "error": "Ошибка. Попробуйте позже.",
+    }
+    if code in errors:
+        await callback.answer(errors[code], show_alert=True)
+        return
+
+    if code == "already":
+        await callback.answer("Вы уже забирали этот подарок.")
+    elif code == "received":
+        await callback.answer("🎉 Подарок получен!", show_alert=True)
+    else:
+        await callback.answer("⏳ Заявка отправлена администратору.", show_alert=True)
+        await notify_admins_claim(callback.bot, callback.from_user, day, gift)
+
+    await render_day(callback, day)
+
+
+# =====================================================
+# АДМИН: ЗАЯВКИ
+# =====================================================
+
+@router.callback_query(F.data == "adv_a_claims")
+async def adm_claims(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+
+    rows = q("""
+        SELECT c.user_id, c.day, u.full_name, u.username
+        FROM advent_claims c LEFT JOIN users u ON u.user_id = c.user_id
+        WHERE c.status = 'pending'
+        ORDER BY c.created_at
+        LIMIT 40
+    """)
+    b = InlineKeyboardBuilder()
+    for r in rows:
+        who = r["full_name"] or f"ID {r['user_id']}"
+        b.button(text=f"🎁 Окошко {r['day']} · {who}",
+                 callback_data=f"adv_c_{r['user_id']}_{r['day']}")
+    b.button(text="⬅️ Назад", callback_data="admin_p_4")
+    b.adjust(1)
+
+    text = ("📥 Заявки на подарки адвента\n\n" +
+            (f"Ожидают: {len(rows)}" if rows else "Нет ожидающих заявок."))
+    await show(callback, text, b.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_c_[0-9]+_[0-9]+$"))
+async def adm_claim_view(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    _, _, uid, day = callback.data.split("_")
+    uid, day = int(uid), int(day)
+
+    rows = q("""
+        SELECT c.*, u.full_name, u.username FROM advent_claims c
+        LEFT JOIN users u ON u.user_id = c.user_id
+        WHERE c.user_id = ? AND c.day = ?
+    """, (uid, day))
+    if not rows or rows[0]["status"] != "pending":
+        await callback.answer("Заявка уже обработана.", show_alert=True)
+        return
+
+    r = rows[0]
+    gift = q("SELECT * FROM advent_gifts WHERE day = ?", (day,))
+    title = gift[0]["title"] if gift else "—"
+    is_number = bool(gift) and gift[0]["kind"] == "number"
+    give = (("📱 Выдать номер", f"adv_n_{uid}_{day}") if is_number
+            else ("✅ Выдать", f"adv_ok_{uid}_{day}"))
+    text = (
+        ("📱 Выдайте номер с адвент-календаря\n\n" if is_number
+         else "📥 Заявка адвента\n\n") +
+        f"Окошко: {day}\nПодарок: {title}\n"
+        f"Пользователь: {person(r)}\nID: {uid}\n"
+        f"Создана: {fmt_dt(r['created_at'])}"
+    )
+    await show(callback, text, kb([
+        [give, ("❌ Отклонить", f"adv_no_{uid}_{day}")],
+        [("⬅️ К заявкам", "adv_a_claims")],
+    ]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_(ok|no)_[0-9]+_[0-9]+$"))
+async def adm_claim_decide(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    _, action, uid, day = callback.data.split("_")
+    uid, day = int(uid), int(day)
+    ok = action == "ok"
+
+    conn = _db()
+    try:
+        cursor = conn.execute(
+            "UPDATE advent_claims SET status = ?, processed_at = ? "
+            "WHERE user_id = ? AND day = ? AND status = 'pending'",
+            ("received" if ok else "rejected",
+             datetime.now().isoformat(), uid, day))
+        conn.commit()
+        changed = cursor.rowcount
+    finally:
+        conn.close()
+
+    if changed != 1:
+        await callback.answer("Заявка уже обработана.", show_alert=True)
+        return
+
+    gift = q("SELECT * FROM advent_gifts WHERE day = ?", (day,))
+    title = gift[0]["title"] if gift else "подарок"
+    if ok:
+        note = ""
+        if gift and gift[0]["value"] and gift[0]["value"] != "-":
+            note = f"\n\n{gift[0]['value']}"
+        user_text = (f"🎄 Ваш подарок за окошко {day} выдан!\n"
+                     f"✅ Получено\n\n🎁 {title}{note}")
+    else:
+        user_text = (f"🎄 Заявка на подарок за окошко {day} отклонена.\n"
+                     "Если это ошибка — напишите в поддержку.")
+    await _send_safe(callback.bot, uid, user_text,
+                     kb([[("🎄 Открыть календарь", "adv")]]))
+
+    await show(
+        callback,
+        f"{'✅ Выдано' if ok else '❌ Отклонено'}: окошко {day}, ID {uid}.",
+        kb([[("📥 К заявкам", "adv_a_claims")]]))
+    await callback.answer("Готово.")
+
+
+# =====================================================
+# АДМИН: ВЫДАЧА НОМЕРА ИЗ АДВЕНТА
+# =====================================================
+
+def pending_claim(uid, day):
+    rows = q("SELECT * FROM advent_claims WHERE user_id = ? AND day = ? "
+             "AND status = 'pending'", (uid, day))
+    return rows[0] if rows else None
+
+
+@router.callback_query(F.data.regexp(r"^adv_n_[0-9]+_[0-9]+$"))
+async def adm_number_start(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    _, _, uid, day = callback.data.split("_")
+    uid, day = int(uid), int(day)
+
+    if not pending_claim(uid, day):
+        await callback.answer("Заявка уже обработана.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(n_uid=uid, n_day=day)
+    await state.set_state(AdvStates.num_phone)
+    await callback.message.answer(
+        f"📱 Введите номер для пользователя {uid} (окошко {day}):")
+    await callback.answer()
+
+
+@router.message(AdvStates.num_phone)
+async def adm_number_phone(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    phone = (message.text or "").strip()
+    if len(phone) < 5:
+        await message.answer("Введите корректный номер.")
+        return
+
+    data = await state.get_data()
+    uid, day = data["n_uid"], data["n_day"]
+
+    conn = _db()
+    try:
+        cursor = conn.execute(
+            "UPDATE advent_claims SET status = 'received', phone = ?, "
+            "processed_at = ? WHERE user_id = ? AND day = ? AND status = 'pending'",
+            (phone, datetime.now().isoformat(), uid, day))
+        conn.commit()
+        changed = cursor.rowcount
+    finally:
+        conn.close()
+
+    if changed != 1:
+        await state.clear()
+        await message.answer("Заявка уже обработана.")
+        return
+
+    sent = await _send_safe(
+        message.bot, uid,
+        f"📱 Ваш номер из адвент-календаря (окошко {day}):\n\n{phone}\n\n"
+        "✅ Получено",
+        kb([[("🎄 Открыть календарь", "adv")]]))
+    if not sent:
+        q("UPDATE advent_claims SET status = 'pending', phone = NULL "
+          "WHERE user_id = ? AND day = ?", (uid, day))
+        await state.clear()
+        await message.answer(
+            "❌ Не удалось отправить номер: пользователь заблокировал бота. "
+            "Заявка осталась в ожидании.")
+        return
+
+    await state.set_state(AdvStates.num_text)
+    await message.answer(
+        "✅ Номер отправлен пользователю!\n\n"
+        "Теперь напишите поздравление, которое получит пользователь "
+        "(например: С Новым годом!):")
+
+
+@router.message(AdvStates.num_text)
+async def adm_number_text(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if not text or len(text) > 1000:
+        await message.answer("Отправьте поздравление текстом, до 1000 символов.")
+        return
+
+    data = await state.get_data()
+    uid, day = data["n_uid"], data["n_day"]
+    q("UPDATE advent_claims SET note = ? WHERE user_id = ? AND day = ?",
+      (text, uid, day))
+    await state.clear()
+
+    sent = await _send_safe(message.bot, uid, f"🎄 {text}")
+    await message.answer(
+        f"✅ Поздравление отправлено (окошко {day}, ID {uid})." if sent
+        else "❌ Не удалось отправить поздравление.",
+        reply_markup=kb([[("📥 К заявкам", "adv_a_claims")]]))
+
+
+# =====================================================
+# АДМИН: ПОДАРКИ
+# =====================================================
+
+KIND_TITLES = {
+    "balance": "💰 Начисление на баланс",
+    "text": "📝 Текст / промокод / ссылка",
+    "manual": "🛠 Ручная выдача по заявке",
+    "number": "📱 Номер (выдаёт админ)",
+}
+
+
+@router.callback_query(F.data == "adv_a_gifts")
+async def adm_gifts(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+
+    gifts = {r["day"]: r for r in q("SELECT * FROM advent_gifts")}
+    b = InlineKeyboardBuilder()
+    for d in range(1, DAYS + 1):
+        g = gifts.get(d)
+        icon = "➕" if not g else ("🎁" if g["active"] else "🔴")
+        b.button(text=f"{icon}{d}", callback_data=f"adv_g_{d}")
+    b.button(text="⬅️ Назад", callback_data="admin_p_4")
+    b.adjust(6, 6, 6, 6, 1)
+
+    await show(
+        callback,
+        f"🎁 Подарки адвента\n\nЗаполнено окошек: {len(gifts)} из {DAYS}\n"
+        "➕ не задан · 🎁 активен · 🔴 скрыт\n\nВыберите окошко:",
+        b.as_markup())
+    await callback.answer()
+
+
+async def render_gift(callback, day):
+    rows = q("SELECT * FROM advent_gifts WHERE day = ?", (day,))
+    claimed = q(
+        "SELECT COUNT(*) c FROM advent_claims WHERE day = ? AND status = 'received'",
+        (day,))[0]["c"]
+    back = [("⬅️ К подаркам", "adv_a_gifts")]
+
+    if not rows:
+        await show(callback, f"🎄 Окошко {day}\n\nПодарок не задан.",
+                   kb([[("➕ Задать подарок", f"adv_ge_{day}")], back]))
+        return
+
+    g = rows[0]
+    value = f"{g['value']} ⭐" if g["kind"] == "balance" else (g["value"] or "—")
+    text = (
+        f"🎄 Окошко {day}\n\n"
+        f"Название: {g['title']}\n"
+        f"Тип: {KIND_TITLES.get(g['kind'], g['kind'])}\n"
+        f"Содержимое: {value}\n"
+        f"Статус: {'🟢 активен' if g['active'] else '🔴 скрыт'}\n"
+        f"Получили: {claimed}"
+    )
+    await show(callback, text, kb([
+        [("✏️ Изменить", f"adv_ge_{day}")],
+        [("🔴 Скрыть" if g["active"] else "🟢 Показать", f"adv_gt_{day}")],
+        [("🗑 Удалить", f"adv_gd_{day}")],
+        back,
+    ]))
+
+
+@router.callback_query(F.data.regexp(r"^adv_g_[0-9]+$"))
+async def adm_gift_view(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    day = int(callback.data.split("_")[2])
+    if 1 <= day <= DAYS:
+        await render_gift(callback, day)
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_g[td]_[0-9]+$"))
+async def adm_gift_toggle_delete(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    action, day = callback.data[:6], int(callback.data.split("_")[2])
+    if action == "adv_gt":
+        q("UPDATE advent_gifts SET active = 1 - active WHERE day = ?", (day,))
+    else:
+        q("DELETE FROM advent_gifts WHERE day = ?", (day,))
+    await render_gift(callback, day)
+    await callback.answer("Готово.")
+
+
+@router.callback_query(F.data.regexp(r"^adv_ge_[0-9]+$"))
+async def adm_gift_edit(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    day = int(callback.data.split("_")[2])
+    await show(callback, f"Что получит пользователь в окошке {day}?", kb([
+        [(KIND_TITLES["balance"], f"adv_gk_{day}_balance")],
+        [(KIND_TITLES["text"], f"adv_gk_{day}_text")],
+        [(KIND_TITLES["manual"], f"adv_gk_{day}_manual")],
+        [(KIND_TITLES["number"], f"adv_gk_{day}_number")],
+        [("⬅️ Назад", f"adv_g_{day}")],
+    ]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_gk_[0-9]+_(balance|text|manual|number)$"))
+async def adm_gift_kind(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    _, _, day, kind = callback.data.split("_")
+    await state.clear()
+    await state.update_data(gift_day=int(day), gift_kind=kind)
+    await state.set_state(AdvStates.title)
+    await callback.message.answer(
+        "Введите название подарка — это увидит пользователь.\n"
+        "Например: Скидка 10 ⭐ или Бонус на баланс")
+    await callback.answer()
+
+
+async def _save_gift(message, state, day, kind, title, value):
+    q("""
+        INSERT INTO advent_gifts (day, kind, title, value, active)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(day) DO UPDATE SET
+            kind = excluded.kind, title = excluded.title,
+            value = excluded.value, active = 1
+    """, (day, kind, title, value))
+
+    await state.clear()
+    await message.answer(
+        f"✅ Подарок для окошка {day} сохранён.",
+        reply_markup=kb([[("🎁 К подарку", f"adv_g_{day}")],
+                         [("⬅️ К подаркам", "adv_a_gifts")]]))
+
+
+@router.message(AdvStates.title)
+async def adm_gift_title(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if not text or len(text) > 100:
+        await message.answer("Введите название текстом, до 100 символов.")
+        return
+
+    data = await state.get_data()
+    if data["gift_kind"] == "number":
+        await _save_gift(message, state, data["gift_day"], "number", text, "-")
+        return
+    await state.update_data(gift_title=text)
+    await state.set_state(AdvStates.value)
+
+    prompts = {
+        "balance": "Введите сумму в Stars, которая зачислится на баланс (число):",
+        "text": "Введите текст подарка: промокод, ссылку или сообщение.\n"
+                "Пользователь увидит его после получения:",
+        "manual": "Введите пояснение для пользователя, которое придёт после выдачи.\n"
+                  "Если не нужно — отправьте «-»:",
+    }
+    await message.answer(prompts[data["gift_kind"]])
+
+
+@router.message(AdvStates.value)
+async def adm_gift_value(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    kind, day = data["gift_kind"], data["gift_day"]
+
+    if kind == "balance":
+        if not text.isdecimal() or not 1 <= int(text) <= 100000:
+            await message.answer("Введите число от 1 до 100000.")
+            return
+        value = str(int(text))
+    else:
+        if not text:
+            await message.answer("Отправьте текст.")
+            return
+        value = text[:1000]
+
+    await _save_gift(message, state, day, kind, data["gift_title"], value)
+
+
+# =====================================================
+# АДМИН: УЧАСТНИКИ
+# =====================================================
+
+@router.callback_query(F.data.regexp(r"^adv_a_users_[0-9]+$"))
+async def adm_participants(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+
+    total = q("SELECT COUNT(DISTINCT user_id) c FROM advent_claims")[0]["c"]
+    page, pages = paginate(total, int(callback.data.split("_")[3]))
+    offset = (page - 1) * PAGE
+
+    rows = q("""
+        SELECT c.user_id, u.full_name, u.username,
+               SUM(c.status = 'received') got,
+               SUM(c.status = 'pending') pend
+        FROM advent_claims c LEFT JOIN users u ON u.user_id = c.user_id
+        GROUP BY c.user_id
+        ORDER BY got DESC, MAX(c.created_at) DESC
+        LIMIT ? OFFSET ?
+    """, (PAGE, offset))
+
+    lines = []
+    for i, r in enumerate(rows, offset + 1):
+        pend = f", на проверке: {r['pend']}" if r["pend"] else ""
+        lines.append(
+            f"{i}. {person(r) if r['full_name'] or r['username'] else 'Без имени'}\n"
+            f"    ID {r['user_id']} · получено {r['got']}/{DAYS}{pend}")
+
+    text = (f"👥 Участники адвента — {total}\nСтраница {page}/{pages}\n\n"
+            + ("\n\n".join(lines) or "Пока никто не участвует."))
+    await show(callback, text, pager("adv_a_users_", page, pages, "admin_p_4"))
+    await callback.answer()
+
+
+# =====================================================
+# АДМИН: НАСТРОЙКИ
+# =====================================================
+
+async def render_settings(callback):
+    on, dated = enabled(), by_date()
+    text = (
+        "⚙️ Настройки адвента\n\n"
+        f"Статус: {'🟢 запущен' if on else '🔴 выключен'}\n"
+        f"Открытие окошек: {'по датам' if dated else 'все сразу'}\n"
+        f"Дата 1-го окошка: {start_date():%d.%m.%Y}\n\n"
+        f"Текст напоминания:\n{get_set('advent_remind')}"
+    )
+    await show(callback, text, kb([
+        [("🔴 Выключить" if on else "🟢 Запустить", "adv_s_enabled")],
+        [("📅 По датам ✅" if dated else "📅 Все сразу ✅", "adv_s_date")],
+        [("🗓 Изменить дату старта", "adv_s_start")],
+        [("✏️ Изменить текст напоминания", "adv_s_remind")],
+        [("⬅️ Назад", "admin_p_4")],
+    ]))
+
+
+@router.callback_query(F.data == "adv_a_set")
+async def adm_settings(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+    await render_settings(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_s_(enabled|date)$"))
+async def adm_settings_toggle(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    if callback.data == "adv_s_enabled":
+        put_set("advent_enabled", "0" if enabled() else "1")
+    else:
+        put_set("advent_by_date", "0" if by_date() else "1")
+    await render_settings(callback)
+    await callback.answer("Сохранено.")
+
+
+@router.callback_query(F.data == "adv_s_start")
+async def adm_start_ask(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdvStates.start)
+    await callback.message.answer(
+        "Введите дату, когда открывается 1-е окошко.\n"
+        "Формат: 01.12.2026")
+    await callback.answer()
+
+
+@router.message(AdvStates.start)
+async def adm_start_save(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    parsed = None
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, fmt).date()
+            break
+        except ValueError:
+            pass
+    if not parsed:
+        await message.answer("Не получилось прочитать дату. Пример: 01.12.2026")
+        return
+
+    put_set("advent_start", parsed.isoformat())
+    await state.clear()
+    await message.answer(
+        f"✅ Дата старта: {parsed:%d.%m.%Y}",
+        reply_markup=kb([[("⚙️ К настройкам", "adv_a_set")]]))
+
+
+@router.callback_query(F.data == "adv_s_remind")
+async def adm_remind_text_ask(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.set_state(AdvStates.remind_text)
+    await callback.message.answer("Введите новый текст напоминания (до 500 символов):")
+    await callback.answer()
+
+
+@router.message(AdvStates.remind_text)
+async def adm_remind_text_save(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+    text = (message.text or "").strip()
+    if not text or len(text) > 500:
+        await message.answer("Введите текст, до 500 символов.")
+        return
+    put_set("advent_remind", text)
+    await state.clear()
+    await message.answer(
+        "✅ Текст напоминания сохранён.",
+        reply_markup=kb([[("🔔 К напоминаниям", "adv_a_remind")],
+                         [("⚙️ К настройкам", "adv_a_set")]]))
+
+
+# =====================================================
+# АДМИН: НАПОМИНАНИЯ УЧАСТНИКАМ
+# =====================================================
+
+BASE_TARGETS = "SELECT u.user_id FROM users u WHERE u.notify = 1 AND u.blocked = 0"
+PARTICIPANTS = " AND u.user_id IN (SELECT user_id FROM advent_claims)"
+
+MODE_TITLES = {
+    "today": "тем, кто не открыл сегодняшнее окошко",
+    "part": "всем участникам адвента",
+    "all": "всем пользователям",
+}
+
+
+def remind_targets(mode):
+    if mode == "all":
+        rows = q(BASE_TARGETS)
+    elif mode == "part":
+        rows = q(BASE_TARGETS + PARTICIPANTS)
+    else:
+        day = current_day()
+        if day is None:
+            return []
+        rows = q(
+            BASE_TARGETS + PARTICIPANTS +
+            " AND u.user_id NOT IN (SELECT user_id FROM advent_claims "
+            "WHERE day = ? AND status IN ('received', 'pending'))", (day,))
+    return [r["user_id"] for r in rows]
+
+
+@router.callback_query(F.data == "adv_a_remind")
+async def adm_remind(callback: CallbackQuery, state: FSMContext):
+    if not _is_admin(callback.from_user.id):
+        return
+    await state.clear()
+
+    day = current_day()
+    day_info = (f"Сегодня окошко №{day}" if day
+                else "Сегодня вне периода календаря")
+    text = (
+        "🔔 Напоминания адвента\n\n"
+        f"{day_info}\n\n"
+        f"Текст:\n{get_set('advent_remind')}\n\n"
+        "Кому отправить? Получат только те, у кого включены уведомления."
+    )
+    await show(callback, text, kb([
+        [(f"👤 Не открыли сегодняшнее ({len(remind_targets('today'))})", "adv_r_today")],
+        [(f"🎄 Всем участникам ({len(remind_targets('part'))})", "adv_r_part")],
+        [(f"📣 Всем пользователям ({len(remind_targets('all'))})", "adv_r_all")],
+        [("✏️ Изменить текст", "adv_s_remind")],
+        [("⬅️ Назад", "admin_p_4")],
+    ]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.regexp(r"^adv_r_(today|part|all)$"))
+async def adm_remind_confirm(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    mode = callback.data.split("_")[2]
+    count = len(remind_targets(mode))
+    if count == 0:
+        await callback.answer("Некому отправлять.", show_alert=True)
+        return
+
+    await show(
+        callback,
+        f"Отправить напоминание {MODE_TITLES[mode]}?\n"
+        f"Получателей: {count}\n\n{get_set('advent_remind')}",
+        kb([[("✅ Отправить", f"adv_rgo_{mode}")],
+            [("❌ Отмена", "adv_a_remind")]]))
+    await callback.answer()
+
+
+async def _remind_job(bot, users, text, report):
+    markup = kb([[("🎄 Открыть календарь", "adv")]])
+    ok = 0
+    for uid in users:
+        ok += await _send_safe(bot, uid, text, markup)
+        await asyncio.sleep(0.05)
+    try:
+        await report(f"✅ Напоминания отправлены: доставлено {ok} из {len(users)}.")
+    except Exception:
+        logging.exception("Не удалось отправить отчёт о напоминаниях")
+
+
+@router.callback_query(F.data.regexp(r"^adv_rgo_(today|part|all)$"))
+async def adm_remind_go(callback: CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        return
+    mode = callback.data.split("_")[2]
+    users = remind_targets(mode)
+    if not users:
+        await callback.answer("Некому отправлять.", show_alert=True)
+        return
+
+    await show(callback, f"⏳ Отправляю напоминания: {len(users)} получателей.",
+               kb([[("⬅️ К напоминаниям", "adv_a_remind")]]))
+    await callback.answer()
+
+    task = asyncio.create_task(_remind_job(
+        callback.bot, users, get_set("advent_remind"), callback.message.answer))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+# =====================================================
 # ЗАПУСК
 # =====================================================
 
@@ -3200,6 +4345,7 @@ async def main():
         )
 
     init_db()
+    setup_advent()
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
